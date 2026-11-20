@@ -6,7 +6,9 @@ export type RunnerState =
   | 'no-service'
   | 'orphan-github'
   | 'orphan-local'
-  | 'unregistered';
+  | 'unregistered'
+  | 'unknown'
+  | 'failed';
 
 export interface GitHubRunner {
   id: number;
@@ -29,6 +31,8 @@ export interface LocalInstance {
   subState: string | null;
   activeSince: string | null;
   legacy: boolean;
+  managed?: boolean;
+  registrationId?: number | null;
 }
 
 export interface RunnerView {
@@ -42,6 +46,7 @@ export interface RunnerView {
 }
 
 export interface Headroom {
+  managedProtocol?: number;
   cpus: number;
   load: { one: number; five: number; fifteen: number };
   memory: { totalBytes: number; availableBytes: number };
@@ -54,7 +59,7 @@ export interface Headroom {
 export interface Inventory {
   runners: RunnerView[];
   headroom: Headroom;
-  cap: { limit: number; used: number; remaining: number; canCreate: boolean };
+  cap: { limit: number; used: number; remaining: number; canCreate: boolean; verified: boolean };
   target: string;
   registrationUrl: string;
   warnings: string[];
@@ -66,6 +71,7 @@ export interface Me {
   target: string;
   cap: number;
   defaultLabels: string[];
+  pollIntervalMs?: number;
 }
 
 export interface AuditEntry {
@@ -74,7 +80,7 @@ export interface AuditEntry {
   action: string;
   target: string | null;
   params: Record<string, unknown>;
-  outcome: 'success' | 'failure';
+  outcome: 'pending' | 'success' | 'failure';
   error?: string;
   durationMs: number;
   requestId: string;

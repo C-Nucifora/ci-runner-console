@@ -23,7 +23,9 @@ export type RunnerState =
   /** A registered instance on this VM that GitHub has no record of. */
   | 'orphan-local'
   /** An instance directory that was never registered with GitHub. */
-  | 'unregistered';
+  | 'unregistered'
+  | 'unknown'
+  | 'failed';
 
 export interface RunnerView {
   name: string;
@@ -49,6 +51,7 @@ export interface Inventory {
     used: number;
     remaining: number;
     canCreate: boolean;
+    verified: boolean;
   };
   target: string;
   registrationUrl: string;
@@ -63,6 +66,8 @@ const NEEDS_ATTENTION: ReadonlySet<RunnerState> = new Set<RunnerState>([
   'unregistered',
   'no-service',
   'disconnected',
+  'unknown',
+  'failed',
 ]);
 
 export function needsAttention(state: RunnerState): boolean {
@@ -76,9 +81,7 @@ function classify(
   if (github && !local) {
     return {
       state: 'orphan-github',
-      detail:
-        'GitHub has a registration for this runner but no matching instance exists on the VM. ' +
-        'Deleting it here will remove the stale registration.',
+      detail: 'GitHub registration is outside the set of runners managed by this VM.',
     };
   }
 
@@ -100,6 +103,9 @@ function classify(
   }
 
   if (github && local) {
+    if (!local.registered) {
+      return { state: 'unregistered', detail: 'The VM no longer has credentials for its recorded registration.' };
+    }
     if (!local.unit || !local.serviceInstalled) {
       return {
         state: 'no-service',
@@ -111,6 +117,9 @@ function classify(
     // systemd is authoritative for whether the process is running. GitHub's view is
     // eventually consistent and lags a stop by some seconds, so a runner that was
     // deliberately stopped must not flash up as a fault in the meantime.
+    if (local.active === 'failed') {
+      return { state: 'failed', detail: 'The runner service failed. Check its logs.' };
+    }
     if (local.active !== 'active') {
       return {
         state: 'stopped',
@@ -187,42 +196,21 @@ export async function buildInventory(
     warnings.push(`VM resource headroom is unavailable (${errText(headroomResult.reason)}).`);
   }
 
-  // Only registered instances can correspond to a GitHub registration. An
-  // unregistered directory that happens to share a name is a different thing and
-  // must not be silently merged with one.
-  const localByName = new Map<string, LocalInstance>();
-  for (const l of locals) {
-    if (l.registered) localByName.set(l.name, l);
-  }
-  const unregisteredLocals = locals.filter((l) => !l.registered);
-
-  const views: RunnerView[] = [];
-  const seen = new Set<string>();
-
-  for (const gh of githubRunners) {
-    const local = localByName.get(gh.name) ?? null;
-    views.push(makeView(gh.name, gh, local, opts.protectedNames));
-    seen.add(gh.name);
-  }
-
-  for (const [name, local] of localByName) {
-    if (seen.has(name)) continue;
-    // If GitHub was unreachable we cannot tell an orphan from a healthy runner, so
-    // do not accuse it of being one.
-    if (githubResult.status === 'rejected') {
-      views.push({
-        ...makeView(name, null, local, opts.protectedNames),
-        state: 'stopped',
-        detail: 'GitHub state unknown — showing local service state only.',
-      });
-    } else {
-      views.push(makeView(name, null, local, opts.protectedNames));
-    }
-    seen.add(name);
-  }
-
-  for (const local of unregisteredLocals) {
-    views.push(makeView(local.name, null, local, opts.protectedNames));
+  // Match only registrations recorded by the privileged VM helper.
+  const byId = new Map(githubRunners.map((runner) => [runner.id, runner]));
+  const matched = new Set<number>();
+  const githubAvailable = githubResult.status === 'fulfilled';
+  const views = locals.map((local) => {
+    const github = local.registrationId == null ? null : byId.get(local.registrationId) ?? null;
+    if (github) matched.add(github.id);
+    const conflictingName = githubRunners.some((runner) =>
+      runner.name.toLowerCase() === local.name.toLowerCase() && runner.id !== github?.id,
+    );
+    return makeView(local.name, github, local, opts.protectedNames,
+      githubAvailable && !conflictingName && (!github || github.name === local.name));
+  });
+  for (const github of githubRunners) {
+    if (!matched.has(github.id)) views.push(makeView(github.name, github, null, opts.protectedNames, true));
   }
 
   views.sort((a, b) => {
@@ -231,14 +219,20 @@ export async function buildInventory(
   });
 
   const used = locals.length;
+  const limit = Math.min(opts.cap, headroom.cap);
+  const verified = githubAvailable && headroomResult.status === 'fulfilled' && headroom.managedProtocol === 1;
+  if (headroomResult.status === 'fulfilled' && headroom.managedProtocol !== 1) {
+    warnings.push('The VM helper needs upgrading before runner management is enabled.');
+  }
   return {
     runners: views,
     headroom,
     cap: {
-      limit: opts.cap,
+      limit,
       used,
-      remaining: Math.max(0, opts.cap - used),
-      canCreate: used < opts.cap,
+      remaining: Math.max(0, limit - used),
+      canCreate: verified && used < limit,
+      verified,
     },
     target: registry.describe(),
     registrationUrl: registry.registrationUrl(),
@@ -252,13 +246,18 @@ function makeView(
   github: GitHubRunner | null,
   local: LocalInstance | null,
   protectedNames: string[],
+  verified: boolean,
 ): RunnerView {
-  const { state, detail } = classify(github, local);
+  const { state, detail } = !verified
+    ? { state: 'unknown' as const, detail: 'GitHub state or runner ownership could not be verified.' }
+    : classify(github, local);
   // The pre-existing instance is not this console's to manage. It predates the
   // console and may be someone else's production runner.
-  const isProtected = protectedNames.includes(name) || Boolean(local?.legacy);
+  const isProtected = protectedNames.some((entry) => entry.toLowerCase() === name.toLowerCase()) || local?.managed !== true;
   const hasUnit = Boolean(local?.unit && local.serviceInstalled);
   const running = local?.active === 'active';
+
+  const canChange = verified && !isProtected && !github?.busy;
 
   return {
     name,
@@ -268,11 +267,11 @@ function makeView(
     local,
     protectedRunner: isProtected,
     actions: {
-      start: !isProtected && hasUnit && !running,
-      stop: !isProtected && hasUnit && running,
-      restart: !isProtected && hasUnit,
-      // An orphan on either side must still be deletable — that is how it gets cleaned up.
-      delete: !isProtected && (Boolean(local) || Boolean(github)),
+      start: canChange && hasUnit && !running && !!github && !!local?.registered,
+      stop: canChange && hasUnit && running,
+      restart: canChange && hasUnit && !!github && !!local?.registered,
+      // Unmanaged and ambiguous GitHub registrations stay read-only.
+      delete: canChange && !!local,
     },
   };
 }

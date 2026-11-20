@@ -49,6 +49,7 @@ export class OidcClient {
     for (const field of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
       if (!meta[field]) throw new OidcError(`OIDC discovery document is missing ${field}`);
     }
+    if (meta.issuer !== this.cfg.issuer) throw new OidcError('OIDC discovery issuer does not match configuration');
     this.#metadata = meta;
     this.#jwks = createRemoteJWKSet(new URL(meta.jwks_uri));
     return meta;
@@ -114,7 +115,8 @@ export class OidcClient {
 
     if (!this.#jwks) throw new OidcError('JWKS not initialised');
     const { payload } = await jwtVerify(tokens.id_token, this.#jwks, {
-      issuer: meta.issuer,
+      issuer: this.cfg.issuer,
+      requiredClaims: ['sub', 'exp', 'iat'],
       audience: this.cfg.clientId,
     });
 
@@ -122,6 +124,7 @@ export class OidcClient {
       throw new OidcError('ID token nonce did not match the login request');
     }
 
+    if (typeof payload.sub !== 'string' || !payload.sub) throw new OidcError('ID token is missing a subject');
     const identity = toIdentity(payload);
 
     if (this.cfg.allowedGroups.length > 0) {

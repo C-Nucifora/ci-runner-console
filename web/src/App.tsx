@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { ATTENTION_STATES } from './components';
 import { RunnersView, type Action } from './RunnersView';
@@ -24,7 +24,7 @@ export function App() {
   const [route, setRoute] = useState<Route>(() => routeFromPath(window.location.pathname));
   const [me, setMe] = useState<Me | null>(null);
   const [inventory, setInventory] = useState<Inventory | null>(null);
-  const [fatal, setFatal] = useState<string | null>(null);
+  const [fatal, setFatal] = useState<{ message: string; expired: boolean } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -48,22 +48,42 @@ export function App() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  const refresh = useCallback(async () => {
+  const activeRefresh = useRef<AbortController | null>(null);
+  const refresh = useCallback(async (force = false) => {
+    if (activeRefresh.current && !force) return;
+    activeRefresh.current?.abort();
+    const controller = new AbortController();
+    activeRefresh.current = controller;
     try {
-      setInventory(await api.inventory());
+      const result = await api.inventory(controller.signal);
+      if (controller.signal.aborted) return;
+      setInventory(result);
       setFatal(null);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) return;
-      setFatal(err instanceof Error ? err.message : String(err));
+      if (controller.signal.aborted) return;
+      setFatal({
+        message: err instanceof Error ? err.message : String(err),
+        expired: err instanceof ApiError && err.status === 401,
+      });
+    } finally {
+      if (activeRefresh.current === controller) activeRefresh.current = null;
     }
   }, []);
 
   useEffect(() => {
     api.me().then(setMe).catch(() => undefined);
     void refresh();
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
+    return () => {
+      activeRefresh.current?.abort();
+      activeRefresh.current = null;
+    };
   }, [refresh]);
+
+  const pollInterval = me?.pollIntervalMs ?? POLL_MS;
+  useEffect(() => {
+    const timer = setInterval(() => void refresh(), pollInterval);
+    return () => clearInterval(timer);
+  }, [refresh, pollInterval]);
 
   /** Runs a mutation, reports it as a toast, and re-reads state either way. */
   const run = useCallback(
@@ -72,15 +92,17 @@ export function App() {
       try {
         await fn();
         pushToast({ tone: 'good', message: success });
+        return null;
       } catch (err) {
         pushToast({
           tone: 'critical',
           message: err instanceof Error ? err.message : String(err),
           hint: err instanceof ApiError ? err.hint : undefined,
         });
+        return err instanceof Error ? err.message : String(err);
       } finally {
+        await refresh(true);
         setBusy(null);
-        await refresh();
       }
     },
     [pushToast, refresh],
@@ -100,12 +122,20 @@ export function App() {
           {inventory ? <span className="target-chip">{inventory.target}</span> : null}
 
           <nav className="nav" aria-label="Sections">
-            <button onClick={() => navigate('runners')} aria-current={route === 'runners' ? 'page' : undefined}>
+            <a href="/" onClick={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              navigate('runners');
+            }} aria-current={route === 'runners' ? 'page' : undefined}>
               Runners
-            </button>
-            <button onClick={() => navigate('settings')} aria-current={route === 'settings' ? 'page' : undefined}>
+            </a>
+            <a href="/settings" onClick={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              navigate('settings');
+            }} aria-current={route === 'settings' ? 'page' : undefined}>
               Settings
-            </button>
+            </a>
           </nav>
 
           <div className="whoami">
@@ -113,8 +143,12 @@ export function App() {
             <button
               className="link"
               onClick={async () => {
-                const { endSessionUrl } = await api.logout();
-                window.location.href = endSessionUrl ?? '/';
+                try {
+                  const { endSessionUrl } = await api.logout();
+                  window.location.href = endSessionUrl ?? '/';
+                } catch (err) {
+                  pushToast({ tone: 'critical', message: err instanceof Error ? err.message : String(err) });
+                }
               }}
             >
               Sign out
@@ -133,10 +167,13 @@ export function App() {
               <div>
                 <strong>Cannot load runner state</strong>
               </div>
-              <div className="hint">{fatal}</div>
+                <div className="hint">{fatal.message}{inventory ? ' Showing the last verified snapshot.' : ''}</div>
+              {fatal.expired ? (
+                <a href={`/auth/login?returnTo=${encodeURIComponent(location.pathname + location.search)}`}>Sign in</a>
+              ) : null}
             </div>
             <div style={{ marginLeft: 'auto' }}>
-              <button className="btn" onClick={() => void refresh()}>
+              <button className="btn" onClick={() => void refresh(true)}>
                 Retry
               </button>
             </div>
@@ -148,6 +185,7 @@ export function App() {
             inventory={inventory}
             me={me}
             busy={busy}
+            stale={fatal !== null}
             onAction={(name, action: Action) =>
               run(`${action}:${name}`, () => api[action](name), `${name} ${pastTense(action)}.`)
             }
@@ -158,21 +196,9 @@ export function App() {
                 `${name} removed from the VM and deregistered from GitHub.`,
               )
             }
-            onCreate={async (name, labels) => {
-              await run(
-                'create',
-                async () => {
-                  const res = await api.create(name, labels);
-                  if (!res.confirmedInGitHub) {
-                    throw new Error(
-                      `${name} was created on the VM but has not appeared online in GitHub yet ` +
-                        `(status: ${res.githubStatus}). Check its logs before relying on it.`,
-                    );
-                  }
-                },
-                `${name} is registered and online in GitHub.`,
-              );
-            }}
+            onCreate={(name, labels) =>
+              run('create', () => api.create(name, labels), `${name} created. Waiting for GitHub to report it online.`)
+            }
           />
         ) : (
           <SettingsView me={me} />
@@ -180,8 +206,9 @@ export function App() {
       </main>
 
       <div className="toasts" aria-live="polite">
+        {busy ? <span role="status">Runner operation in progress…</span> : null}
         {toasts.map((t) => (
-          <div className="toast" data-tone={t.tone} key={t.id}>
+          <div className="toast" role={t.tone === 'critical' ? 'alert' : undefined} data-tone={t.tone} key={t.id}>
             <span aria-hidden="true">{t.tone === 'good' ? '✓' : '✕'}</span>
             <div>
               <div>{t.message}</div>

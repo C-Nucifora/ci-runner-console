@@ -25,7 +25,7 @@ const ALLOWLIST = [
 ];
 
 /** Mirrors the validation the runner VM applies, so bad input fails here with a clear message. */
-const RUNNER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const RUNNER_NAME = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const LABEL = /^[A-Za-z0-9._-]{1,39}$/;
 
 const createRunnerBody = z.object({
@@ -81,6 +81,24 @@ export function registerApiRoutes(
     }
   }
 
+  let mutationInProgress = false;
+  async function mutate<T>(operation: () => Promise<T>) {
+    if (mutationInProgress) throw new HttpError(409, 'Another runner operation is in progress. Refresh before retrying.');
+    mutationInProgress = true;
+    try {
+      return await operation();
+    } finally {
+      mutationInProgress = false;
+    }
+  }
+
+  function verifiedRunner(views: RunnerView[], name: string): RunnerView {
+    const view = findRunner(views, name);
+    if (view.state === 'unknown') throw new HttpError(503, 'Runner ownership or GitHub state is unavailable.');
+    if (view.github?.busy) throw new HttpError(409, 'This runner is executing a job.');
+    return view;
+  }
+
   async function inventory() {
     return buildInventory(registry, control, {
       cap: config.runners.cap,
@@ -112,6 +130,7 @@ export function registerApiRoutes(
       target: registry.describe(),
       cap: config.runners.cap,
       defaultLabels: config.runners.defaultLabels,
+      pollIntervalMs: config.pollIntervalMs,
     };
   });
 
@@ -124,7 +143,7 @@ export function registerApiRoutes(
     requireIdentity(req);
     const { limit } = req.query as { limit?: string };
     const parsed = Number.parseInt(limit ?? '100', 10);
-    return { entries: await audit.tail(Number.isFinite(parsed) ? Math.min(parsed, 500) : 100) };
+    return { entries: await audit.tail(Number.isFinite(parsed) ? Math.max(1, Math.min(parsed, 500)) : 100) };
   });
 
   app.get('/api/health', async (req) => {
@@ -253,14 +272,14 @@ export function registerApiRoutes(
   });
 
   for (const action of ['start', 'stop', 'restart'] as const) {
-    app.post(`/api/runners/:name/${action}`, async (req) => {
+    app.post(`/api/runners/:name/${action}`, async (req) => mutate(async () => {
       const identity = requireIdentity(req);
       requireSameOrigin(req);
       const { name } = req.params as { name: string };
       if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
       const before = await inventory();
-      const view = findRunner(before.runners, name);
+      const view = verifiedRunner(before.runners, name);
       if (!view.actions[action]) {
         throw new HttpError(409, `${name} cannot be ${pastTense(action)} in its current state (${view.state}).`);
       }
@@ -273,10 +292,10 @@ export function registerApiRoutes(
           return { ok: true, ...result };
         },
       );
-    });
+    }));
   }
 
-  app.post('/api/runners', async (req) => {
+  app.post('/api/runners', async (req) => mutate(async () => {
     const identity = requireIdentity(req);
     requireSameOrigin(req);
 
@@ -287,7 +306,11 @@ export function registerApiRoutes(
     const { name } = parsed.data;
     const labels = dedupe([...config.runners.defaultLabels, ...parsed.data.labels]);
 
+    if (labels.join(',').length > 256 || labels.some((label) => !LABEL.test(label))) {
+      throw new HttpError(400, 'Combined labels must be valid and use at most 256 characters.');
+    }
     const before = await inventory();
+    if (!before.cap.verified) throw new HttpError(503, 'Runner inventory or VM capacity could not be verified.');
     if (!before.cap.canCreate) {
       throw new HttpError(
         409,
@@ -295,7 +318,7 @@ export function registerApiRoutes(
         'Raise RUNNER_CAP only if the VM has the CPU and memory to back it, or remove an existing runner first.',
       );
     }
-    if (before.runners.some((r) => r.name === name)) {
+    if (before.runners.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
       throw new HttpError(
         409,
         `A runner named ${name} already exists.`,
@@ -323,25 +346,19 @@ export function registerApiRoutes(
           registrationToken: registration.token,
         });
 
-        const online = await waitForGitHub(registry, name, 60_000);
-        return {
-          ok: true,
-          ...created,
-          confirmedInGitHub: Boolean(online),
-          githubStatus: online?.status ?? 'unknown',
-        };
+        return { ok: true, ...created, githubStatus: 'pending' };
       },
     );
-  });
+  }));
 
-  app.delete('/api/runners/:name', async (req) => {
+  app.delete('/api/runners/:name', async (req) => mutate(async () => {
     const identity = requireIdentity(req);
     requireSameOrigin(req);
     const { name } = req.params as { name: string };
     if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
     const before = await inventory();
-    const view = findRunner(before.runners, name);
+    const view = verifiedRunner(before.runners, name);
 
     return audited(
       audit,
@@ -353,45 +370,26 @@ export function registerApiRoutes(
         requestId: req.id,
       },
       async () => {
-        const steps: string[] = [];
-
-        // Remove the local instance first, using a removal token so the runner
-        // deregisters itself cleanly. If that fails we still force the GitHub side
-        // below, because a half-deleted runner is worse than either extreme.
-        if (view.local) {
-          const removal = await registry.createRemoveToken();
-          const result = await control.remove(name, removal.token);
-          steps.push(
-            result.deregisteredLocally
-              ? 'local instance removed and deregistered'
-              : 'local instance removed (self-deregistration failed; forcing via API)',
-          );
+        if (!view.actions.delete) throw new HttpError(409, 'This runner cannot be deleted in its current state.');
+        const id = view.local?.registrationId;
+        if (view.local?.registered && id == null) {
+          throw new HttpError(409, 'Registration ownership is unavailable. Review this runner on the VM.');
         }
-
-        // Re-read GitHub rather than trusting the pre-action snapshot: config.sh
-        // remove may already have cleared the registration.
-        const remaining = await registry.listRunners().catch(() => null);
-        const stale = remaining?.find((r) => r.name === name) ?? null;
-        if (stale) {
-          await registry.deleteRunner(stale.id);
-          steps.push('GitHub registration deleted');
-        } else if (view.github) {
-          steps.push('GitHub registration already gone');
+        // Delete only the registration bound to this instance. Keep local recovery
+        // information if the GitHub operation fails or cannot be confirmed.
+        if (view.local?.serviceInstalled && view.local.active === 'active') await control.stop(name);
+        if (view.github && id === view.github.id) await registry.deleteRunner(id);
+        if (id != null && (await registry.listRunners()).some((runner) => runner.id === id)) {
+          throw new HttpError(502, 'GitHub has not confirmed removal. Refresh and retry.');
         }
-
-        // Prove no orphan survived on either side.
-        const after = await inventory().catch(() => null);
-        const leftover = after?.runners.find((r) => r.name === name) ?? null;
-        if (leftover) {
-          throw new Error(
-            `${name} still appears as ${leftover.state} after deletion — manual cleanup needed.`,
-          );
+        await control.remove(name);
+        if ((await control.list()).some((runner) => runner.dir === view.local?.dir)) {
+          throw new HttpError(502, 'The VM has not confirmed removal. Refresh and retry.');
         }
-
-        return { ok: true, steps };
+        return { ok: true };
       },
     );
-  });
+  }));
 
   app.setErrorHandler((err, req, reply: FastifyReply) => {
     if (err instanceof HttpError) {
@@ -405,24 +403,13 @@ export function registerApiRoutes(
       req.log.warn({ err: err.message }, 'runner VM error');
       return reply.code(502).send({ error: err.message });
     }
-    if ((err as { validation?: unknown }).validation) {
-      return reply.code(400).send({ error: (err as Error).message });
+    const status = (err as { statusCode?: number })?.statusCode;
+    if (status && status >= 400 && status < 500) {
+      return reply.code(status).send({ error: err instanceof Error ? err.message : "Invalid request" });
     }
     req.log.error({ err }, 'unhandled error');
     return reply.code(500).send({ error: 'Internal error' });
   });
-}
-
-async function waitForGitHub(registry: RunnerRegistry, name: string, timeoutMs: number) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const runners = await registry.listRunners().catch(() => []);
-    const found = runners.find((r) => r.name === name);
-    if (found?.status === 'online') return found;
-    await new Promise((r) => setTimeout(r, 3000));
-  }
-  const runners = await registry.listRunners().catch(() => []);
-  return runners.find((r) => r.name === name) ?? null;
 }
 
 function dedupe(values: string[]): string[] {

@@ -174,6 +174,7 @@ function AuditSection({ entries }: { entries: AuditEntry[] }) {
           </select>
           <select value={outcome} onChange={(e) => setOutcome(e.target.value)} aria-label="Filter by outcome">
             <option value="all">Any outcome</option>
+            <option value="pending">Intent recorded</option>
             <option value="success">Success only</option>
             <option value="failure">Failures only</option>
           </select>
@@ -204,9 +205,9 @@ function AuditSection({ entries }: { entries: AuditEntry[] }) {
                   {e.target ? ` → ${e.target}` : ''}
                   <span style={{ color: 'var(--text-muted)' }}> · {Math.round(e.durationMs)}ms</span>
                 </span>
-                <span className="badge" data-tone={e.outcome === 'success' ? 'good' : 'critical'}>
+                <span className="badge" data-tone={e.outcome === 'success' ? 'good' : e.outcome === 'pending' ? 'idle' : 'critical'}>
                   <span className="dot" aria-hidden="true" />
-                  <span aria-hidden="true">{e.outcome === 'success' ? '✓' : '✕'}</span>
+                  <span aria-hidden="true">{e.outcome === 'success' ? '✓' : e.outcome === 'pending' ? '◐' : '✕'}</span>
                   {e.outcome}
                 </span>
                 {e.error ? <span className="err">{e.error}</span> : null}

@@ -3,7 +3,7 @@ import { api } from './api';
 import { ATTENTION_STATES, Banner, HeadroomStrip, Section, STATE, StateBadge } from './components';
 import type { Inventory, Me, RunnerView } from './types';
 
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const NAME_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 /** GitHub adds these itself; showing them as ordinary labels implies we chose them. */
 const AUTOMATIC_LABELS = new Set(['self-hosted', 'Linux', 'X64', 'Windows', 'macOS', 'ARM64']);
 
@@ -13,12 +13,13 @@ interface Props {
   inventory: Inventory | null;
   me: Me | null;
   busy: string | null;
+  stale: boolean;
   onAction: (name: string, action: Action) => void;
   onDelete: (name: string) => void;
-  onCreate: (name: string, labels: string[]) => Promise<void>;
+  onCreate: (name: string, labels: string[]) => Promise<string | null>;
 }
 
-export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate }: Props) {
+export function RunnersView({ inventory, me, busy, stale, onAction, onDelete, onCreate }: Props) {
   const [adding, setAdding] = useState(false);
   const [logs, setLogs] = useState<{ name: string; lines: string[] } | null>(null);
   const [logError, setLogError] = useState<string | null>(null);
@@ -45,6 +46,7 @@ export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate 
   }
 
   const attention = groups.attention;
+  const mutationsBlocked = stale || busy !== null;
 
   return (
     <>
@@ -75,6 +77,9 @@ export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate 
       ) : null}
 
       <div className="card summary">
+        <time dateTime={inventory.fetchedAt} title="Last inventory refresh">
+          Updated {new Date(inventory.fetchedAt).toLocaleTimeString()}
+        </time>
         <span className="stat">
           <span className="dot" style={{ background: 'var(--status-good)' }} />
           <b>{counts.online}</b> online
@@ -108,11 +113,11 @@ export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate 
         <button
           className="btn primary"
           onClick={() => setAdding(true)}
-          disabled={!inventory.cap.canCreate || busy !== null}
+          disabled={!inventory.cap.canCreate || mutationsBlocked}
           title={
             inventory.cap.canCreate
               ? 'Register another runner instance on the CI VM'
-              : `The VM is at its limit of ${inventory.cap.limit} instances`
+              : inventory.cap.verified === false ? 'Runner capacity is unverified' : `The VM is at its limit of ${inventory.cap.limit} instances`
           }
         >
           Add runner
@@ -129,9 +134,9 @@ export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate 
             <div className="runner-list">
               {runners.map((r) => (
                 <RunnerCard
-                  key={r.name}
+                  key={r.local?.dir ?? r.github?.id ?? r.name}
                   runner={r}
-                  busy={busy}
+                  busy={mutationsBlocked ? 'blocked' : null}
                   onAction={onAction}
                   onDelete={onDelete}
                   onLogs={showLogs}
@@ -154,6 +159,7 @@ export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate 
       {adding ? (
         <AddRunnerDialog
           inventory={inventory}
+          stale={stale}
           defaultLabels={me?.defaultLabels ?? []}
           onClose={() => setAdding(false)}
           onCreate={onCreate}
@@ -313,25 +319,28 @@ function RunnerCard({
 
 function AddRunnerDialog({
   inventory,
+  stale,
   defaultLabels,
   onClose,
   onCreate,
 }: {
   inventory: Inventory;
+  stale: boolean;
   defaultLabels: string[];
   onClose: () => void;
-  onCreate: (name: string, labels: string[]) => Promise<void>;
+  onCreate: (name: string, labels: string[]) => Promise<string | null>;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState('');
   const [labels, setLabels] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     ref.current?.showModal();
   }, []);
 
-  const duplicate = inventory.runners.some((r) => r.name === name);
+  const duplicate = inventory.runners.some((r) => r.name.toLowerCase() === name.toLowerCase());
   const badName = name.length > 0 && !NAME_RE.test(name);
   const problem = badName
     ? 'Use letters, digits, dot, dash or underscore, starting with a letter or digit.'
@@ -345,33 +354,36 @@ function AddRunnerDialog({
   };
 
   return (
-    <dialog ref={ref} onCancel={close} onClose={onClose}>
+    <dialog ref={ref} aria-labelledby="add-runner-title" onCancel={(event) => { if (submitting) event.preventDefault(); else close(); }} onClose={onClose}>
       <form
         method="dialog"
         onSubmit={async (e) => {
           e.preventDefault();
-          if (problem || !name || submitting) return;
+          if (problem || !name || submitting || stale || !inventory.cap.canCreate) return;
+          setError(null);
           setSubmitting(true);
           try {
-            await onCreate(
+            const failure = await onCreate(
               name,
               labels.split(',').map((s) => s.trim()).filter(Boolean),
             );
-            close();
+            if (failure) setError(failure);
+            else close();
           } finally {
             setSubmitting(false);
           }
         }}
       >
         <div className="dialog-head">
-          <h3>Add a runner</h3>
+          <h3 id="add-runner-title">Add a runner</h3>
           <p>
-            Registers a new instance on the CI VM and waits for GitHub to report it online.{' '}
+            Creates a runner on the CI VM. GitHub connection status appears in the runner list.{' '}
             {inventory.cap.remaining} slot{inventory.cap.remaining === 1 ? '' : 's'} remaining.
           </p>
         </div>
 
         <div className="dialog-body">
+          {error ? <p role="alert">{error}</p> : null}
           <div className="field">
             <label htmlFor="rname">Name</label>
             <input
@@ -382,9 +394,10 @@ function AddRunnerDialog({
               autoComplete="off"
               autoFocus
               disabled={submitting}
+              aria-describedby="runner-name-hint"
               aria-invalid={Boolean(problem)}
             />
-            <span className="hint" data-error={Boolean(problem)}>
+            <span id="runner-name-hint" className="hint" data-error={Boolean(problem)}>
               {problem ?? 'Must be unique across the target.'}
             </span>
           </div>
@@ -411,7 +424,7 @@ function AddRunnerDialog({
           <button type="button" className="btn" onClick={close} disabled={submitting}>
             Cancel
           </button>
-          <button className="btn primary" type="submit" disabled={submitting || !name || Boolean(problem)}>
+          <button className="btn primary" type="submit" disabled={submitting || stale || !inventory.cap.canCreate || !name || Boolean(problem)}>
             {submitting ? 'Creating…' : 'Add runner'}
           </button>
         </div>

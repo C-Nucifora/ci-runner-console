@@ -1,4 +1,5 @@
-import { appendFile, mkdir, open } from 'node:fs/promises';
+import { mkdir, open } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { dirname } from 'node:path';
 import type { Identity } from './auth/session.js';
 
@@ -8,7 +9,7 @@ export interface AuditEntry {
   action: string;
   target: string | null;
   params: Record<string, unknown>;
-  outcome: 'success' | 'failure';
+  outcome: 'pending' | 'success' | 'failure';
   error?: string;
   durationMs: number;
   requestId: string;
@@ -23,50 +24,55 @@ export interface AuditEntry {
  * call sites pass tokens separately from `params` for exactly that reason.
  */
 export class AuditLog {
-  #ready: Promise<void> | null = null;
-
   constructor(private readonly path: string) {}
 
-  async #ensureDir(): Promise<void> {
-    this.#ready ??= mkdir(dirname(this.path), { recursive: true }).then(() => undefined);
-    return this.#ready;
-  }
-
   async record(entry: AuditEntry): Promise<void> {
-    await this.#ensureDir();
+    await mkdir(dirname(this.path), { recursive: true });
+    const file = await open(this.path, 'a+', 0o600);
     try {
-      await appendFile(this.path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-    } catch (err) {
-      // An unwritable audit log must be loud. It must not, however, take down the
-      // console — losing visibility of a completed action is worse than logging late.
-      console.error('[audit] failed to write entry', {
-        action: entry.action,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const { size } = await file.stat();
+      const last = Buffer.alloc(1);
+      if (size) await file.read(last, 0, 1, size - 1);
+      const separator = size && last[0] !== 10 ? '\n' : '';
+      await file.appendFile(`${separator}${JSON.stringify(entry)}\n`);
+      await file.sync();
+      if (size === 0) {
+        const directory = await open(dirname(this.path), 'r');
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
+      }
+    } finally {
+      await file.close();
     }
   }
 
-  /** Most recent entries first. Reads the whole file; fine at this volume. */
+  /** Most recent entries first, with bounded memory use. */
   async tail(limit = 200): Promise<AuditEntry[]> {
     let handle;
     try {
       handle = await open(this.path, 'r');
-    } catch {
-      return [];
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw err;
     }
+    const stream = handle.createReadStream({ autoClose: false });
     try {
-      const text = await handle.readFile('utf8');
       const entries: AuditEntry[] = [];
-      for (const line of text.split('\n')) {
+      for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
         if (!line.trim()) continue;
         try {
           entries.push(JSON.parse(line) as AuditEntry);
+          if (entries.length > limit) entries.shift();
         } catch {
-          /* skip a torn line rather than failing the whole view */
+          /* A partial final line can follow an interrupted write. */
         }
       }
-      return entries.slice(-limit).reverse();
+      return entries.reverse();
     } finally {
+      stream.destroy();
       await handle.close();
     }
   }
@@ -88,39 +94,32 @@ export async function audited<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const started = Date.now();
+  const event = {
+    actor: { sub: ctx.identity.sub, username: ctx.identity.username, email: ctx.identity.email },
+    action: ctx.action,
+    target: ctx.target ?? null,
+    params: ctx.params ?? {},
+    requestId: ctx.requestId,
+  };
+  await log.record({ ...event, at: new Date().toISOString(), outcome: 'pending', durationMs: 0 });
+
+  async function outcome(status: 'success' | 'failure') {
+    const entry = { ...event, outcome: status, at: new Date().toISOString(), durationMs: Date.now() - started };
+    try {
+      await log.record(entry);
+    } catch {
+      // Keep the original operation result. The durable intent can be matched
+      // to the system journal if the audit file became unwritable mid-operation.
+      console.error('[audit] could not append operation outcome', entry);
+    }
+  }
+  let result: T;
   try {
-    const result = await fn();
-    await log.record({
-      at: new Date().toISOString(),
-      actor: {
-        sub: ctx.identity.sub,
-        username: ctx.identity.username,
-        email: ctx.identity.email,
-      },
-      action: ctx.action,
-      target: ctx.target ?? null,
-      params: ctx.params ?? {},
-      outcome: 'success',
-      durationMs: Date.now() - started,
-      requestId: ctx.requestId,
-    });
-    return result;
+    result = await fn();
   } catch (err) {
-    await log.record({
-      at: new Date().toISOString(),
-      actor: {
-        sub: ctx.identity.sub,
-        username: ctx.identity.username,
-        email: ctx.identity.email,
-      },
-      action: ctx.action,
-      target: ctx.target ?? null,
-      params: ctx.params ?? {},
-      outcome: 'failure',
-      error: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - started,
-      requestId: ctx.requestId,
-    });
+    await outcome('failure');
     throw err;
   }
+  await outcome('success');
+  return result;
 }

@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { GitHubRunner, RunnerRegistry } from '../src/github/registry.js';
+import { buildInventory } from '../src/reconcile.js';
+import type { Headroom, LocalInstance, RunnerVmControl } from '../src/vm/ctl.js';
+
+const local: LocalInstance = {
+  dir: '/opt/runners/example',
+  name: 'example',
+  registered: true,
+  registrationId: 10,
+  managed: true,
+  unit: 'ci-runner-example.service',
+  serviceInstalled: true,
+  active: 'active',
+  enabled: 'enabled',
+  subState: 'running',
+  activeSince: null,
+  legacy: false,
+};
+const remote: GitHubRunner = {
+  id: 10, name: 'example', os: 'linux', status: 'online', busy: false, labels: [],
+};
+const headroom: Headroom = {
+  managedProtocol: 1, cap: 1, instances: 1, remaining: 0, cpus: 4,
+  load: { one: 0, five: 0, fifteen: 0 },
+  memory: { totalBytes: 1, availableBytes: 1 },
+  disk: { totalBytes: 1, freeBytes: 1 },
+};
+
+function inventory(
+  runners: GitHubRunner[] | Error,
+  capacity = headroom,
+  instance = local,
+) {
+  const registry = {
+    listRunners: async () => {
+      if (runners instanceof Error) throw runners;
+      return runners;
+    },
+    describe: () => 'test',
+    registrationUrl: () => 'https://github.com/example/test',
+  };
+  const control = { list: async () => [instance], headroom: async () => capacity };
+  return buildInventory(registry as RunnerRegistry, control as RunnerVmControl, { cap: 3, protectedNames: [] });
+}
+
+test('busy jobs block lifecycle actions, including deletion', async () => {
+  const view = await inventory([{ ...remote, busy: true }]);
+  assert.equal(view.runners[0]?.state, 'busy');
+  assert.deepEqual(view.runners[0]?.actions, { start: false, stop: false, restart: false, delete: false });
+});
+
+test('a same-name replacement and an external registration are read-only', async () => {
+  const view = await inventory([{ ...remote, id: 999 }, { ...remote, id: 1000, name: 'another-vm' }]);
+  assert.equal(view.runners.length, 3);
+  assert.ok(view.runners.every((runner) => !runner.actions.delete));
+  assert.ok(view.runners.some((runner) => runner.state === 'unknown'));
+});
+
+test('outage leaves an active runner unverified and blocks create', async () => {
+  const view = await inventory(new Error('unavailable'));
+  assert.equal(view.runners[0]?.state, 'unknown');
+  assert.equal(view.runners[0]?.local?.active, 'active');
+  assert.equal(view.runners[0]?.actions.stop, false);
+  assert.equal(view.cap.canCreate, false);
+});
+
+test('reports the lower effective cap and rejects an older VM helper for create', async () => {
+  const full = await inventory([remote]);
+  assert.equal(full.cap.limit, 1);
+  assert.equal(full.cap.canCreate, false);
+  const old = await inventory([remote], { ...headroom, managedProtocol: undefined, cap: 3 });
+  assert.equal(old.cap.verified, false);
+  assert.equal(old.cap.canCreate, false);
+});
+
+test('old installations are visible without granting management', async () => {
+  const view = await inventory([remote], headroom, { ...local, managed: undefined, registrationId: undefined });
+  assert.ok(view.runners.every((runner) => runner.protectedRunner && !runner.actions.delete));
+});
+
+test('failed services have a distinct state', async () => {
+  const view = await inventory([remote], headroom, { ...local, active: 'failed' });
+  assert.equal(view.runners[0]?.state, 'failed');
+});

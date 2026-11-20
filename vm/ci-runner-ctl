@@ -13,7 +13,10 @@ CONF=/etc/ci-runner-ctl.conf
 RUNNERS_DIR=/opt/runners
 LEGACY_DIR=/opt/actions-runner
 DIST_DIR=/opt/runner-dist
-RUNNER_USER=runner
+STATE_DIR=/var/lib/ci-runner-ctl
+RUNNER_VERSION=2.336.0
+REGISTRATION_URL=''
+RUNNER_GROUP=''
 
 MAX_RUNNERS=3
 # shellcheck source=/dev/null
@@ -58,17 +61,10 @@ read_token() {
 enumerate() {
   local d name unit
   for d in "$LEGACY_DIR" "$RUNNERS_DIR"/*; do
-    [[ -d $d && -x $d/config.sh ]] || continue
-    name=''
-    [[ -r $d/.runner ]] && name=$(python3 -c '
-import json,sys
-try:
-    print(json.load(open(sys.argv[1])).get("agentName",""))
-except Exception:
-    print("")' "$d/.runner" 2>/dev/null || true)
-    [[ -z $name ]] && name=$(basename "$d")
-    unit=''
-    [[ -r $d/.service ]] && unit=$(tr -d '\n\r' < "$d/.service")
+    [[ -d $d && ! -L $d ]] || continue
+    name=${d##*/}
+    valid_name "$name" || continue
+    unit=$(unit_for "$d" || true)
     printf '%s\t%s\t%s\n' "$d" "$name" "$unit"
   done
 }
@@ -81,10 +77,26 @@ dir_for() {
   return 1
 }
 
+managed() {
+  [[ $1 == "$RUNNERS_DIR/"* && -f $STATE_DIR/${1##*/}/owner ]]
+}
+
+require_managed() {
+  managed "$1" || die "this runner is outside the managed VM inventory"
+}
+
 unit_for() {
   local d=$1
-  [[ -r $d/.service ]] || return 1
-  tr -d '\n\r' < "$d/.service"
+  if managed "$d"; then
+    printf 'ci-runner-%s.service' "${d##*/}"
+
+  fi
+}
+
+job_user() {
+  local hash
+  hash=$(printf '%s' "$1" | sha256sum)
+  printf 'crcjob_%s' "${hash:0:20}"
 }
 
 # `systemctl is-active` prints the state and *also* exits non-zero for anything
@@ -113,16 +125,19 @@ cmd_list() {
         substate=$(systemctl show -p SubState --value "$u" 2>/dev/null || true)
         since=$(systemctl show -p ActiveEnterTimestamp --value "$u" 2>/dev/null || true)
       fi
-      python3 - "$d" "$n" "$u" "$active" "$enabled" "$substate" "$since" <<'PY'
+      python3 - "$d" "$n" "$u" "$active" "$enabled" "$substate" "$since" "$STATE_DIR" <<'PY'
 import json,sys,os
-d,n,u,active,enabled,substate,since = sys.argv[1:8]
+d,n,u,active,enabled,substate,since,state = sys.argv[1:9]
+managed = d.startswith("/opt/runners/") and os.path.isfile(os.path.join(state,n,"owner"))
+registration = os.path.join(state,n,"registration")
+registration_id = int(open(registration).read()) if managed and os.path.isfile(registration) else None
 # .credentials is the actual registration; .runner alone only records intent, and
 # treating the two as equivalent would merge a half-configured directory with a
 # real GitHub registration of the same name.
 registered = os.path.exists(os.path.join(d,".credentials"))
 print(json.dumps({
   "dir": d, "name": n, "unit": u or None,
-  "registered": registered,
+  "registered": registered, "managed": managed, "registrationId": registration_id,
   "serviceInstalled": bool(u) and os.path.exists("/etc/systemd/system/"+u),
   "active": active or None, "enabled": enabled or None,
   "subState": substate or None, "activeSince": since or None,
@@ -147,7 +162,7 @@ for line in open("/proc/meminfo"):
 total,used,free = shutil.disk_usage("/")
 load1,load5,load15 = os.getloadavg()
 print(json.dumps({
-  "ok": True,
+  "ok": True, "managedProtocol": 1,
   "cpus": os.cpu_count(),
   "load": {"one": round(load1,2), "five": round(load5,2), "fifteen": round(load15,2)},
   "memory": {"totalBytes": mem.get("MemTotal",0), "availableBytes": mem.get("MemAvailable",0)},
@@ -180,7 +195,9 @@ cmd_logs() {
   require_name "$name"
   valid_lines "$lines" || die "invalid line count"
   d=$(dir_for "$name") || die "no such runner instance: $name"
-  u=$(unit_for "$d") || die "runner $name has no installed service"
+  require_managed "$d"
+  u=$(unit_for "$d")
+  [[ -f /etc/systemd/system/$u ]] || die "runner $name has no installed service"
   journalctl -u "$u" -n "$lines" --no-pager -o short-iso 2>/dev/null \
     | python3 -c 'import json,sys;print(json.dumps({"ok":True,"lines":sys.stdin.read().splitlines()}))'
 }
@@ -189,12 +206,14 @@ svc_action() {
   local name=$1 action=$2 d u
   require_name "$name"
   d=$(dir_for "$name") || die "no such runner instance: $name"
-  u=$(unit_for "$d") || die "runner $name has no installed service"
+  require_managed "$d"
+  u=$(unit_for "$d")
+  [[ -f /etc/systemd/system/$u ]] || die "runner $name has no installed service"
   systemctl "$action" "$u" >&2 || die "systemctl $action failed for $u"
   # enable/disable alongside start/stop so the state survives a VM reboot.
   case $action in
-    start)   systemctl enable "$u" >&2 2>/dev/null || true ;;
-    stop)    systemctl disable "$u" >&2 2>/dev/null || true ;;
+    start)   systemctl enable "$u" >&2 || die "service started but enabling it at boot failed" ;;
+    stop)    systemctl disable "$u" >&2 || die "service stopped but disabling it at boot failed" ;;
   esac
   printf '{"ok":true,"name":%s,"unit":%s,"action":%s,"active":%s}\n' \
     "$(json_str "$name")" "$(json_str "$u")" "$(json_str "$action")" \
@@ -207,78 +226,116 @@ cmd_create() {
   # No extra labels is a legitimate choice: the runner still gets GitHub's
   # automatic self-hosted/Linux/X64 set.
   [[ -z $labels ]] || valid_labels "$labels" || die "invalid labels"
-  valid_url "$url" || die "invalid GitHub URL"
-  [[ -z $group ]] || valid_group "$group" || die "invalid runner group"
+  valid_url "$url" && [[ $url == "$REGISTRATION_URL" ]] || die "registration target does not match VM configuration"
+  [[ $group == "$RUNNER_GROUP" ]] || die "runner group does not match VM configuration"
 
   local count
   count=$(enumerate | wc -l)
   (( count < MAX_RUNNERS )) || die "runner cap reached ($count/$MAX_RUNNERS)"
 
-  dir_for "$name" >/dev/null 2>&1 && die "a runner instance named $name already exists"
+  local existing
+  for existing in "$LEGACY_DIR" "$RUNNERS_DIR"/*; do
+    [[ -d $existing ]] || continue
+    existing=${existing##*/}
+    [[ ${existing,,} != ${name,,} ]] || die "a runner instance named $name already exists"
+  done
 
-  local dist
-  dist=$(ls -1 "$DIST_DIR"/actions-runner-linux-x64-*.tar.gz 2>/dev/null | sort -V | tail -1) \
-    || die "no runner distribution staged in $DIST_DIR"
-  [[ -r $dist ]] || die "no runner distribution staged in $DIST_DIR"
+  local dist=$DIST_DIR/actions-runner-linux-x64-$RUNNER_VERSION.tar.gz
+  [[ -f $dist && -r $dist ]] || die "configured runner distribution is unavailable"
 
-  local token
+  local token d=$RUNNERS_DIR/$name account unit record=$STATE_DIR/$name
   token=$(read_token)
-
-  local d=$RUNNERS_DIR/$name
-  mkdir -p "$d"
-  # Fresh unpack every time. Never copy another instance's directory — .credentials
-  # and .runner are per-registration and sharing them corrupts both runners.
-  tar xzf "$dist" -C "$d"
-  chown -R "$RUNNER_USER":"$RUNNER_USER" "$d"
-
-  local args=(--unattended --url "$url" --token "$token" --name "$name"
-              --work _work --replace=false)
-  # config.sh rejects an empty --labels value, so omit the flag entirely rather
-  # than passing "".
-  [[ -n $labels ]] && args+=(--labels "$labels")
-  [[ -n $group ]] && args+=(--runnergroup "$group")
-
-  if ! sudo -u "$RUNNER_USER" -H "$d/config.sh" "${args[@]}" >&2; then
-    rm -rf "$d"
-    die "config.sh failed; instance directory removed"
+  account=$(job_user "$name")
+  unit=ci-runner-$name.service
+  mkdir -m 0700 "$record" || die "an incomplete operation already exists for $name"
+  if getent passwd "$account" >/dev/null || ! useradd --system --user-group --no-create-home \
+      --home-dir "$d" --shell /usr/sbin/nologin "$account"; then
+    rmdir "$record"
+    die "dedicated job account is unavailable"
   fi
+  printf '%s\n' "$account" > "$record/owner"
+  mkdir -m 0700 "$d" || die "creating the runner directory failed"
+  tar xzf "$dist" -C "$d" || die "unpacking failed; the runner directory is available for cleanup"
+  install -m 0755 "$d/bin/runsvc.sh" "$d/runsvc.sh" || die "runner service launcher is unavailable; runner retained"
+  chown -R "$account:$account" "$d"
 
-  if ! ( cd "$d" && ./svc.sh install "$RUNNER_USER" >&2 && ./svc.sh start >&2 ); then
-    # Leave GitHub clean if the service could not be brought up.
-    sudo -u "$RUNNER_USER" -H "$d/config.sh" remove --token "$token" >&2 2>/dev/null || true
-    rm -rf "$d"
-    die "service install/start failed; instance rolled back"
+  local args=(--unattended --url "$url" --name "$name" --work _work)
+  [[ -z $labels ]] || args+=(--labels "$labels")
+  [[ -z $group ]] || args+=(--runnergroup "$group")
+
+  local configured=true id
+  if ! printf '%s\n' "$token" | (cd "$d" && runuser -u "$account" -- /bin/bash -c '
+    IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN
+    export ACTIONS_RUNNER_INPUT_TOKEN
+    exec ./config.sh "$@"
+  ' runner-config "${args[@]}" 9>&- >&2); then
+    configured=false
   fi
+  # Inspect the result as the job user. No job has started under this account yet.
+  id=$(cd "$d" && runuser -u "$account" -- python3 -c '
+import json
+with open(".runner") as f:
+    agent = json.load(f).get("agentId")
+if type(agent) is int and 0 < agent < 2**53:
+    print(agent)
+' 9>&- 2>/dev/null || true)
+  if [[ $id =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$id" > "$record/registration"
+  else
+    die "GitHub registration could not be verified; the runner directory was retained"
+  fi
+  [[ $configured == true ]] || die "runner configuration failed; the registration record was retained"
 
-  local u
-  u=$(unit_for "$d" || echo '')
-  [[ -n $u ]] && systemctl enable "$u" >&2 2>/dev/null || true
-  printf '{"ok":true,"name":%s,"dir":%s,"unit":%s,"active":%s}\n' \
-    "$(json_str "$name")" "$(json_str "$d")" "$(json_str "$u")" \
-    "$(json_str "$([[ -n $u ]] && unit_active "$u" || echo unknown)")"
+  # The service definition is generated by root. Runner distribution scripts only
+  # execute with the dedicated job identity.
+  cat > "/etc/systemd/system/$unit" <<UNIT
+[Unit]
+Description=GitHub Actions runner $name
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=$account
+Group=$account
+WorkingDirectory=$d
+ExecStart=$d/runsvc.sh
+Restart=on-failure
+TimeoutStopSec=5min
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload >&2 || die "systemd reload failed; runner retained"
+  systemctl enable --now "$unit" >&2 || die "service installation or startup failed; runner retained"
+  [[ $(unit_active "$unit") == active ]] || die "runner service is not active; runner retained"
+  printf '{"ok":true,"name":%s,"dir":%s,"unit":%s,"active":%s,"registrationId":%s}\n' \
+    "$(json_str "$name")" "$(json_str "$d")" "$(json_str "$unit")" \
+    "$(json_str "$(unit_active "$unit")")" "$id"
 }
 
 cmd_remove() {
-  local name=$1 d u token
+  local name=$1 d u account record
   require_name "$name"
   d=$(dir_for "$name") || die "no such runner instance: $name"
-  [[ $d != "$LEGACY_DIR" ]] || die "refusing to remove the pre-existing $LEGACY_DIR instance"
+  require_managed "$d"
+  record=$STATE_DIR/$name
+  u=$(unit_for "$d")
+  account=$(job_user "$name")
 
-  token=$(read_token)
-
-  u=$(unit_for "$d" || echo '')
-  if [[ -n $u ]]; then
-    systemctl stop "$u" >&2 2>/dev/null || true
-    systemctl disable "$u" >&2 2>/dev/null || true
-    ( cd "$d" && ./svc.sh uninstall >&2 2>/dev/null ) || true
+  if [[ -f /etc/systemd/system/$u ]]; then
+    systemctl stop "$u" >&2 || die "service stop failed; runner retained"
+    systemctl disable "$u" >&2 || die "service disable failed; runner retained"
+    rm -f -- "/etc/systemd/system/$u"
   fi
-  # Deregister from GitHub before deleting the directory. If this fails the caller
-  # still removes the GitHub side over the API, but doing it here keeps the runner's
-  # own view consistent.
-  local deregistered=true
-  sudo -u "$RUNNER_USER" -H "$d/config.sh" remove --token "$token" >&2 || deregistered=false
-  rm -rf "$d"
-  printf '{"ok":true,"name":%s,"deregisteredLocally":%s}\n' "$(json_str "$name")" "$deregistered"
+  systemctl daemon-reload >&2 || die "systemd reload failed; runner retained"
+  if getent passwd "$account" >/dev/null; then
+    userdel "$account" >&2 || die "job account is still in use; runner retained"
+  fi
+  rm -rf -- "$d"
+  rm -rf -- "$record"
+  printf '{"ok":true,"name":%s}\n' "$(json_str "$name")"
 }
 
 # ---------------------------------------------------------------- dispatch
@@ -287,6 +344,12 @@ cmd_remove() {
 [[ $# -ge 1 ]] || die "no subcommand"
 
 sub=$1; shift
+case $sub in
+  start|stop|restart|create|remove)
+    exec 9>"$STATE_DIR/mutation.lock"
+    flock -n 9 || die "another VM mutation is in progress"
+    ;;
+esac
 case $sub in
   list)     [[ $# -eq 0 ]] || die "list takes no arguments"; cmd_list ;;
   headroom) [[ $# -eq 0 ]] || die "headroom takes no arguments"; cmd_headroom ;;

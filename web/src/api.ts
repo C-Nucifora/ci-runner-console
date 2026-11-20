@@ -20,14 +20,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
 
-  if (res.status === 401) {
-    // The session expired behind the user's back; bounce through Authentik again.
-    window.location.href = `/auth/login?returnTo=${encodeURIComponent(window.location.pathname)}`;
-    throw new ApiError('Signed out', 401);
-  }
+  if (res.status === 401) throw new ApiError('Your session expired. Sign in again.', 401);
 
   const text = await res.text();
-  const body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let body: Record<string, unknown> = {};
+  if (text) {
+    try {
+      const value: unknown = JSON.parse(text);
+      if (typeof value === 'object' && value !== null) body = value as Record<string, unknown>;
+      else if (res.ok) throw new Error();
+    } catch {
+      if (res.ok) throw new ApiError('The server returned an invalid response.', res.status);
+    }
+  }
 
   if (!res.ok) {
     throw new ApiError(
@@ -41,7 +46,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   me: () => request<Me>('/api/me'),
-  inventory: () => request<Inventory>('/api/inventory'),
+  inventory: (signal?: AbortSignal) => request<Inventory>('/api/inventory', { signal }),
   audit: (limit = 100) => request<{ entries: AuditEntry[] }>(`/api/audit?limit=${limit}`),
   health: () => request<{ checks: HealthCheck[] }>('/api/health'),
   settings: () => request<{ groups: SettingsGroup[] }>('/api/settings'),
@@ -52,13 +57,13 @@ export const api = {
   restart: (name: string) => request(`/api/runners/${encodeURIComponent(name)}/restart`, { method: 'POST' }),
 
   create: (name: string, labels: string[]) =>
-    request<{ confirmedInGitHub: boolean; githubStatus: string }>('/api/runners', {
+    request<{ githubStatus: 'pending' }>('/api/runners', {
       method: 'POST',
       body: JSON.stringify({ name, labels }),
     }),
 
   remove: (name: string) =>
-    request<{ steps: string[] }>(`/api/runners/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/runners/${encodeURIComponent(name)}`, { method: 'DELETE' }),
 
   logout: () => request<{ endSessionUrl: string | null }>('/auth/logout', { method: 'POST' }),
 };

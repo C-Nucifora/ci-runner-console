@@ -64,6 +64,8 @@ async function checkGitHub({
 
     // Classic and OAuth tokens advertise their scopes in a response header.
     // Fine-grained tokens do not, which is itself worth reporting.
+    const expiry = rate.headers['github-authentication-token-expiration'];
+    if (typeof expiry === 'string') facts.push({ label: 'Token expiration', value: expiry });
     const scopes = rate.headers['x-oauth-scopes'];
     facts.push({
       label: 'Token scopes',
@@ -79,7 +81,7 @@ async function checkGitHub({
       id: 'github',
       label: 'GitHub API',
       ok: true,
-      detail: `Authenticated and able to administer runners on ${registry.describe()}.`,
+      detail: `Authenticated and able to list runners on ${registry.describe()}.`,
       facts,
     };
   } catch (err) {
@@ -110,6 +112,7 @@ async function checkRunnerVm({
 
   try {
     const headroom = await control.headroom();
+    if (headroom.managedProtocol !== 1) throw new Error('Runner VM helper needs upgrading');
     facts.push(
       { label: 'Instances', value: `${headroom.instances} of ${headroom.cap}` },
       { label: 'CPU / memory', value: `${headroom.cpus} vCPU, ${gib(headroom.memory.totalBytes)} total` },

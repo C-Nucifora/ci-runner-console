@@ -46,6 +46,13 @@ async function main() {
   const app = Fastify({
     logger: {
       level: process.env.LOG_LEVEL ?? 'info',
+      serializers: {
+        req: (request) => ({
+          method: request.method,
+          url: request.url?.split('?', 1)[0],
+          remoteAddress: request.ip,
+        }),
+      },
       // Belt and braces: even if a token reached the logger, it would not be printed.
       redact: {
         paths: [
@@ -105,7 +112,11 @@ async function main() {
 
   // Unauthenticated on purpose, and deliberately free of anything sensitive: this is
   // what the Cloudflare tunnel and any uptime check will hit.
-  app.get('/healthz', async () => ({ status: 'ok', service: 'ci-runner-console' }));
+  const releaseFile = new URL('./BUILD_ID', import.meta.url);
+  const buildId = await readFile(releaseFile, 'utf8').then((value) => value.trim()).catch(() => undefined);
+  app.get('/healthz', async (_req, reply) => {
+    return reply.header('cache-control', 'no-store').send({ status: 'ok', service: 'ci-runner-console', buildId });
+  });
 
   registerAuthRoutes(app, { config, oidc, sessions, loginStates });
   registerApiRoutes(app, { config, sessions, registry, credential, control, audit });

@@ -139,7 +139,8 @@ select {
   padding: 0.15rem;
 }
 
-.nav button {
+.nav a {
+  text-decoration: none;
   border: none;
   background: none;
   color: var(--text-secondary);
@@ -150,7 +151,7 @@ select {
   cursor: pointer;
 }
 
-.nav button[aria-current='page'] {
+.nav a[aria-current='page'] {
   background: var(--surface);
   color: var(--text-primary);
   box-shadow: var(--shadow);

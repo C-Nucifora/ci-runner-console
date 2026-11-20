@@ -81,7 +81,7 @@ export class RunnerVm {
           let code = 0;
 
           stream.on('close', (exitCode: number | null) => {
-            code = exitCode ?? 0;
+            code = exitCode ?? 255;
             finish(() => resolve({ code, stdout, stderr }));
           });
           stream.on('data', (d: Buffer) => {

@@ -11,9 +11,12 @@ export interface LocalInstance {
   subState: string | null;
   activeSince: string | null;
   legacy: boolean;
+  managed?: boolean;
+  registrationId?: number | null;
 }
 
 export interface Headroom {
+  managedProtocol?: number;
   cpus: number;
   load: { one: number; five: number; fifteen: number };
   memory: { totalBytes: number; availableBytes: number };
@@ -67,17 +70,13 @@ export class RunnerVmControl {
   }) {
     const argv = ['create', args.name, args.labels.join(','), args.url];
     if (args.runnerGroup) argv.push(args.runnerGroup);
-    return this.vm.json<{ name: string; dir: string; unit: string; active: string }>(
+    return this.vm.json<{ name: string; dir: string; unit: string; active: string; registrationId: number }>(
       argv,
       args.registrationToken,
     );
   }
 
-  /** `removeToken` is passed over stdin and is never logged or persisted. */
-  async remove(name: string, removeToken: string) {
-    return this.vm.json<{ name: string; deregisteredLocally: boolean }>(
-      ['remove', name],
-      removeToken,
-    );
+  async remove(name: string) {
+    return this.vm.json<{ name: string }>(['remove', name]);
   }
 }

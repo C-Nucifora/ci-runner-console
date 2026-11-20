@@ -53,7 +53,7 @@ const schema = z.object({
   vm: z.object({
     host: nonEmpty,
     port: z.coerce.number().int().min(1).max(65535).default(22),
-    user: nonEmpty.default('runner'),
+    user: nonEmpty.default('crc-control'),
     privateKeyPath: nonEmpty,
     /**
      * Pinned host key in OpenSSH `authorized_keys` form (`ssh-ed25519 AAAA...`).
@@ -66,7 +66,7 @@ const schema = z.object({
   }),
 
   runners: z.object({
-    cap: z.coerce.number().int().min(1).max(16).default(3),
+    cap: z.coerce.number().int().positive().default(3),
     defaultLabels: z.array(z.string()).default([]),
     /** Refuse to touch these names even if they appear in the inventory. */
     protectedNames: z.array(z.string()).default([]),

@@ -14,7 +14,9 @@ interface Presentation {
 }
 
 export const STATE: Record<RunnerState, Presentation> = {
-  'orphan-github': { tone: 'critical', glyph: '✕', label: 'Orphan in GitHub', rank: 0 },
+  'orphan-github': { tone: 'critical', glyph: '✕', label: 'External registration', rank: 0 },
+  unknown: { tone: 'warning', glyph: '▲', label: 'Unverified', rank: 1 },
+  failed: { tone: 'critical', glyph: '✕', label: 'Service failed', rank: 0 },
   'orphan-local': { tone: 'critical', glyph: '✕', label: 'Orphan on VM', rank: 0 },
   disconnected: { tone: 'warning', glyph: '▲', label: 'Disconnected', rank: 1 },
   'no-service': { tone: 'warning', glyph: '▲', label: 'No service', rank: 1 },
@@ -25,7 +27,8 @@ export const STATE: Record<RunnerState, Presentation> = {
 };
 
 export const ATTENTION_STATES: RunnerState[] = [
-  'orphan-github',
+  'unknown',
+  'failed',
   'orphan-local',
   'disconnected',
   'no-service',

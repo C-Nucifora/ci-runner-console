@@ -4,6 +4,7 @@ import type { LoginStateStore, SessionStore } from '../auth/session.js';
 import type { Config } from '../config.js';
 
 export const SESSION_COOKIE = 'crc_session';
+const LOGIN_COOKIE = 'crc_login';
 
 export function registerAuthRoutes(
   app: FastifyInstance,
@@ -35,7 +36,9 @@ export function registerAuthRoutes(
       });
       const url = new URL(begun.url);
       url.searchParams.set('state', state);
-      return reply.redirect(url.toString());
+      return reply.setCookie(LOGIN_COOKIE, state, {
+        path: '/auth/callback', httpOnly: true, sameSite: 'lax', secure: secureCookie, maxAge: 600,
+      }).redirect(url.toString());
     } catch (err) {
       req.log.error({ err }, 'failed to start OIDC login');
       return reply.code(502).type('text/html').send(loginErrorPage(err));
@@ -52,7 +55,9 @@ export function registerAuthRoutes(
         .send(loginErrorPage(new Error(query.error_description || query.error)));
     }
 
-    const pending = loginStates.consume(query.state);
+    const matchingBrowser = typeof query.state === 'string' && req.cookies[LOGIN_COOKIE] === query.state;
+    const pending = matchingBrowser ? loginStates.consume(query.state) : null;
+    if (matchingBrowser) reply.clearCookie(LOGIN_COOKIE, { path: '/auth/callback' });
     if (!pending) {
       // Covers a replayed callback, an expired login, and a CSRF attempt alike.
       return reply
@@ -84,6 +89,9 @@ export function registerAuthRoutes(
   });
 
   app.post('/auth/logout', async (req, reply) => {
+    if (req.headers.origin && req.headers.origin !== config.publicBaseUrl) {
+      return reply.code(403).send({ error: 'Cross-origin request refused' });
+    }
     const cookie = req.cookies[SESSION_COOKIE];
     sessions.destroy(cookie);
     reply.clearCookie(SESSION_COOKIE, { path: '/' });
