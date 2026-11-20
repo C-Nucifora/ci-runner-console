@@ -100,7 +100,7 @@ Nothing sensitive is in this repository.
 deploy/deploy.sh <host>
 ```
 
-The deploy script requires a clean checkout, Node.js 20.19 or 22+ on the
+The deploy script requires a clean checkout, Node.js 22 or later on the
 control-plane host, and noninteractive deployment sudo. It stages a full
 release under `/opt/ci-runner-console/releases`, switches the `current` link,
 checks the running commit through `/healthz`, and restores the previous release

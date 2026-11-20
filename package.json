@@ -5,7 +5,7 @@
   "description": "Web console for self-hosted GitHub Actions runner instances on a dedicated CI VM",
   "type": "module",
   "engines": {
-    "node": ">=20.19"
+    "node": ">=22"
   },
   "scripts": {
     "build": "npm run build:server && npm run build:web",

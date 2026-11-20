@@ -22,16 +22,21 @@ staged=$1 build=$2
 app=/opt/ci-runner-console
 envfile=/etc/ci-runner-console.env
 unit=/etc/systemd/system/ci-runner-console.service
+dropin=$unit.d/zz-ci-runner-console-release.conf
 [[ -f $envfile ]] || { echo "Missing $envfile" >&2; exit 1; }
 for tool in npm curl python3 flock systemd-run; do command -v "$tool" >/dev/null; done
-/usr/bin/node -e 'const [major, minor] = process.versions.node.split(".").map(Number);
-  if (!(major === 20 && minor >= 19 || major >= 22)) process.exit(1)' ||
-  { echo "/usr/bin/node must be Node.js 20.19 or 22+" >&2; exit 1; }
+runtime=$(systemctl show ci-runner-console.service -p ExecStart --value | sed -nE 's/^\{ path=([^ ;]+) ;.*/\1/p')
+runtime=${runtime:-/usr/bin/node}
+[[ $runtime =~ ^/[A-Za-z0-9._/-]+/node$ && -x $runtime ]] ||
+  { echo "Could not determine the console's Node.js executable" >&2; exit 1; }
+"$runtime" -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)' ||
+  { echo "Node.js 22+ is required for the console runtime" >&2; exit 1; }
+export PATH="$(dirname "$runtime"):$PATH"
 exec 9>/run/lock/ci-runner-console-deploy
 flock 9
 chown root:root "$envfile"
 chmod 0600 "$envfile"
-origin=$(systemd-run --quiet --wait --pipe -p "EnvironmentFile=$envfile" /usr/bin/node -e '
+origin=$(systemd-run --quiet --wait --pipe -p "EnvironmentFile=$envfile" "$runtime" -e '
   let host = process.env.HOST || "0.0.0.0";
   if (host === "0.0.0.0") host = "127.0.0.1";
   if (host === "::") host = "::1";
@@ -54,6 +59,7 @@ chmod 0750 "$release"
 previous=$(readlink "$app/current" || true)
 backup=$(mktemp -d "$app/.rollback.XXXXXXXX")
 if [[ -f $unit ]]; then cp "$unit" "$backup/unit"; fi
+if [[ -f $dropin ]]; then cp "$dropin" "$backup/dropin"; fi
 activating=false
 rollback() {
   if [[ $activating == true ]]; then
@@ -62,6 +68,11 @@ rollback() {
       mv -Tf "$backup/previous" "$app/current"
     else
       rm -f "$app/current"
+    fi
+    if [[ -f $backup/dropin ]]; then
+      install -m 0644 "$backup/dropin" "$dropin"
+    else
+      rm -f "$dropin"
     fi
     if [[ -f $backup/unit ]]; then
       install -m 0644 "$backup/unit" "$unit"
@@ -79,12 +90,18 @@ ln -s "$release" "$backup/current"
 activating=true
 mv -Tf "$backup/current" "$app/current"
 install -o root -g root -m 0644 "$staged/deploy/ci-runner-console.service" "$unit"
+install -d -m 0755 "$unit.d"
+printf '[Service]\nExecStart=\nExecStart=%s %s/current/dist/index.js\n' "$runtime" "$app" > "$backup/next-dropin"
+install -o root -g root -m 0644 "$backup/next-dropin" "$dropin"
 systemctl daemon-reload
+effective=$(systemctl show ci-runner-console.service -p ExecStart --value)
+[[ $effective == *"argv[]=$runtime $app/current/dist/index.js ;"* ]] ||
+  { echo "Another systemd override prevents the new release from starting" >&2; exit 1; }
 systemctl restart ci-runner-console.service
 healthy=false
 for attempt in {1..20}; do
-  if curl -fsS --max-time 2 "$origin/healthz" |
-    python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("buildId") != sys.argv[1])' "$build"; then
+  if response=$(curl -fs --max-time 2 "$origin/healthz") &&
+    python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("buildId") != sys.argv[1])' "$build" <<< "$response"; then
     healthy=true
     break
   fi

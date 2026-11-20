@@ -110,8 +110,31 @@ unit_active() {
 
 # ---------------------------------------------------------------- subcommands
 
+# Older services remain visible using systemd's root-owned configuration.
+# These unit names are used for inventory only.
+legacy_units() {
+  local units
+  mapfile -t units < <(systemctl list-unit-files 'actions.runner.*.service' --no-legend --no-pager |
+    awk '$1 ~ /^actions[.]runner[.][A-Za-z0-9._-]+[.]service$/ { print $1 }')
+  (("${#units[@]}" > 0)) || return 0
+  systemctl show -p Id -p WorkingDirectory -p FragmentPath -- "${units[@]}" |
+    python3 -c '
+import sys
+for block in sys.stdin.read().strip().split("\n\n"):
+    properties = dict(line.split("=",1) for line in block.splitlines() if "=" in line)
+    unit = properties.get("Id", "")
+    directory = properties.get("WorkingDirectory", "")
+    if properties.get("FragmentPath") == "/etc/systemd/system/" + unit and directory:
+        print(directory + "\t" + unit)
+'
+}
+
 cmd_list() {
   local d n u active enabled substate since
+  local -A previous_units=()
+  while IFS=$'\t' read -r d u; do
+    [[ -n $d && -n $u ]] && previous_units["$d"]=$u
+  done < <(legacy_units)
   {
     printf '{"ok":true,"instances":['
     local first=1
@@ -119,6 +142,7 @@ cmd_list() {
       [[ $first == 1 ]] || printf ','
       first=0
       active=''; enabled=''; substate=''; since=''
+      if [[ -z $u ]]; then u=${previous_units[$d]:-}; fi
       if [[ -n $u ]]; then
         active=$(systemctl is-active "$u" 2>/dev/null || true)
         enabled=$(systemctl is-enabled "$u" 2>/dev/null || true)
