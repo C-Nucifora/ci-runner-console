@@ -11,8 +11,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=ciconsole
 Group=ciconsole
-WorkingDirectory=/opt/ci-runner-console
-ExecStart=/usr/bin/node /opt/ci-runner-console/dist/index.js
+WorkingDirectory=/opt/ci-runner-console/current
+ExecStart=/usr/bin/node /opt/ci-runner-console/current/dist/index.js
 
 # Secrets live only in this root-owned 0600 file, which systemd reads as root and
 # hands to the service. Nothing sensitive is in the unit or on the command line.

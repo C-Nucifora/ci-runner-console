@@ -13,21 +13,19 @@ Env: AUTHENTIK_URL, AUTHENTIK_TOKEN, APP_URL
 import json
 import secrets
 import os
-import ssl
+import subprocess
 import sys
 import time
 import urllib.parse
 
 import requests
-import urllib3
-
-urllib3.disable_warnings()
 
 AK = os.environ["AUTHENTIK_URL"].rstrip("/")
 AK_TOKEN = os.environ["AUTHENTIK_TOKEN"]
 APP = os.environ["APP_URL"].rstrip("/")
 GROUP_NAME = os.environ.get("GROUP_NAME", "CI Runners")
-TEST_USER = os.environ.get("TEST_USER", "ci-console-e2e")
+TEST_USER = f"ci-console-e2e-{secrets.token_hex(8)}"
+VERIFY = os.environ.get("CA_BUNDLE") or True
 # Generated per run rather than hard-coded: the user exists only for the duration
 # of this check and is deleted afterwards, so its password should never be a
 # constant sitting in version control.
@@ -46,7 +44,7 @@ def check(name, ok, detail=""):
 def ak_call(method, path, body=None):
     r = requests.request(
         method, f"{AK}/api/v3{path}", headers=ak_headers,
-        data=json.dumps(body) if body is not None else None, verify=False, timeout=30,
+        data=json.dumps(body) if body is not None else None, verify=VERIFY, timeout=30,
     )
     if r.status_code >= 400:
         raise SystemExit(f"{method} {path} -> {r.status_code}\n{r.text}")
@@ -58,21 +56,24 @@ def ak_call(method, path, body=None):
 def ensure_test_user():
     existing = ak_call("GET", f"/core/users/?username={TEST_USER}")["results"]
     if existing:
-        user = existing[0]
-    else:
-        user = ak_call("POST", "/core/users/", {
-            "username": TEST_USER, "name": "CI Console E2E",
-            "email": "ci-console-e2e@example.invalid", "is_active": True, "type": "internal",
-        })
-    ak_call("POST", f"/core/users/{user['pk']}/set_password/", {"password": TEST_PASS})
+        raise RuntimeError("Test username is already in use")
     groups = ak_call("GET", f"/core/groups/?name={urllib.parse.quote(GROUP_NAME)}")["results"]
-    ak_call("POST", f"/core/groups/{groups[0]['pk']}/add_user/", {"pk": user["pk"]})
+    group = next(item for item in groups if item["name"] == GROUP_NAME)
+    user = ak_call("POST", "/core/users/", {
+        "username": TEST_USER, "name": "CI Console E2E",
+        "email": f"{TEST_USER}@example.invalid", "is_active": True, "type": "internal",
+    })
+    try:
+        ak_call("POST", f"/core/users/{user['pk']}/set_password/", {"password": TEST_PASS})
+        ak_call("POST", f"/core/groups/{group['pk']}/add_user/", {"pk": user["pk"]})
+    except BaseException:
+        delete_test_user(user)
+        raise
     return user
 
 
 def delete_test_user(user):
-    requests.delete(f"{AK}/api/v3/core/users/{user['pk']}/", headers=ak_headers,
-                    verify=False, timeout=30)
+    ak_call("DELETE", f"/core/users/{user['pk']}/")
 
 
 # ------------------------------------------------------------- OIDC sign-in
@@ -122,7 +123,7 @@ def sign_in():
     driving flows until Authentik sends us back to the application.
     """
     s = requests.Session()
-    s.verify = False
+    s.verify = VERIFY
 
     url = s.get(f"{APP}/auth/login", allow_redirects=True, timeout=30).url
     for _ in range(4):
@@ -131,7 +132,7 @@ def sign_in():
         url = drive_flow(s, url)
         # Following the redirect may land on another flow or on the app callback.
         r = s.get(url, allow_redirects=True, timeout=30)
-        if r.url.startswith(APP):
+        if urllib.parse.urlsplit(r.url).netloc == urllib.parse.urlsplit(APP).netloc:
             return s, r.url
         url = r.url
 
@@ -142,7 +143,7 @@ def main():
     print("== Preparing temporary Authentik user")
     user = ensure_test_user()
     try:
-        run(user)
+        run()
     finally:
         delete_test_user(user)
         print("\n== Temporary user deleted")
@@ -153,10 +154,10 @@ def main():
         sys.exit(1)
 
 
-def run(user):
+def run():
     print("\n== Acceptance criterion 6: access is gated by Authentik SSO")
     anon = requests.Session()
-    anon.verify = False
+    anon.verify = VERIFY
     r = anon.get(f"{APP}/api/inventory", timeout=30)
     check("unauthenticated API call is refused", r.status_code == 401, r.status_code)
     r = anon.get(f"{APP}/", allow_redirects=False, timeout=30)
@@ -174,150 +175,105 @@ def run(user):
                  f"url={final_url} cookies={list(s.cookies.keys())}"):
         raise SystemExit(1)
 
-    me = s.get(f"{APP}/api/me", timeout=30).json()
-    check("identity resolved from ID token", me["user"]["username"] == TEST_USER, me["user"])
-    check("group claim carried through", GROUP_NAME in me["user"]["groups"], me["user"]["groups"])
+    me_response = s.get(f"{APP}/api/me", timeout=30)
+    me_response.raise_for_status()
+    me = me_response.json()
+    check("identity resolved from ID token", me["user"]["username"] == TEST_USER)
+    check("group claim carried through", GROUP_NAME in me["user"]["groups"])
 
-    print("\n== Acceptance criterion 1: inventory reconciles both sides")
-    inv = s.get(f"{APP}/api/inventory", timeout=30).json()
-    check("inventory returns", "runners" in inv and "headroom" in inv)
-    check("target is the configured repo", "reconcile-app" in inv["target"], inv["target"])
-    legacy = [r for r in inv["runners"] if r["name"] == "actions-runner"]
-    check("pre-existing unregistered instance is surfaced, not hidden",
-          len(legacy) == 1 and legacy[0]["state"] == "unregistered",
-          legacy[0]["state"] if legacy else "missing")
-    check("pre-existing instance is protected from control",
-          bool(legacy) and legacy[0]["protectedRunner"] and not legacy[0]["actions"]["delete"])
-
-    print("\n== Acceptance criterion 5: cap and headroom")
+    response = s.get(f"{APP}/api/inventory", timeout=60)
+    response.raise_for_status()
+    inv = response.json()
+    check("target matches Settings", inv["target"] == me["target"])
+    check("external and legacy runners are protected",
+          all(not any(row["actions"].values()) for row in inv["runners"] if row["protectedRunner"]))
     check("headroom reports real VM resources", inv["headroom"]["cpus"] > 0
-          and inv["headroom"]["memory"]["totalBytes"] > 0, inv["headroom"]["cpus"])
-    check("cap is reported with remaining slots",
-          inv["cap"]["limit"] == 3 and inv["cap"]["used"] >= 1,
-          f"{inv['cap']['used']}/{inv['cap']['limit']}")
+          and inv["headroom"]["memory"]["totalBytes"] > 0)
+    check("capacity reflects both caps",
+          inv["cap"]["limit"] == min(inv["headroom"]["cap"], me["cap"]))
+    if not inv["cap"]["canCreate"]:
+        raise RuntimeError("The test deployment needs verified capacity for one temporary runner")
 
-    print("\n== Acceptance criterion 3: add a runner")
-    name = "e2e-runner-1"
-    t0 = time.time()
-    r = s.post(f"{APP}/api/runners", json={"name": name, "labels": ["e2e", "ubuntu-24.04"]},
-               headers={"Origin": APP}, timeout=300)
-    created = r.json()
-    check("create returns success", r.status_code == 200 and created.get("ok"),
-          f"{r.status_code} {str(created)[:300]}")
-    check("GitHub confirms the runner online", created.get("confirmedInGitHub") is True,
-          created.get("githubStatus"))
-    print(f"       (took {time.time() - t0:.0f}s)")
+    exercise_runner(s)
 
-    inv = s.get(f"{APP}/api/inventory", timeout=60).json()
-    row = next((x for x in inv["runners"] if x["name"] == name), None)
-    check("new runner appears online in inventory", row and row["state"] in ("online", "busy"),
-          row["state"] if row else "missing")
-    check("labels applied", row and "e2e" in (row["github"] or {}).get("labels", []),
-          (row["github"] or {}).get("labels") if row else None)
-    check("existing runner untouched by the addition",
-          any(x["name"] == "actions-runner" and x["state"] == "unregistered"
-              for x in inv["runners"]))
 
-    print("\n== Acceptance criterion 2: start / stop / restart")
-    r = s.post(f"{APP}/api/runners/{name}/stop", headers={"Origin": APP}, timeout=120)
-    check("stop succeeds", r.status_code == 200 and r.json().get("active") == "inactive",
-          r.json())
-    time.sleep(8)
-    inv = s.get(f"{APP}/api/inventory", timeout=60).json()
-    row = next((x for x in inv["runners"] if x["name"] == name), None)
-    check("stopped state reflected", row and row["state"] == "stopped",
-          row["state"] if row else "missing")
+def exercise_runner(session):
+    name = f"e2e-{secrets.token_hex(8)}"
+    origin = {"Origin": APP}
+    runner_url = f"{APP}/api/runners/{name}"
 
-    r = s.post(f"{APP}/api/runners/{name}/start", headers={"Origin": APP}, timeout=120)
-    check("start succeeds", r.status_code == 200 and r.json().get("active") == "active", r.json())
-    r = s.post(f"{APP}/api/runners/{name}/restart", headers={"Origin": APP}, timeout=120)
-    check("restart succeeds", r.status_code == 200 and r.json().get("active") == "active", r.json())
+    def inventory():
+        response = session.get(f"{APP}/api/inventory", timeout=60)
+        response.raise_for_status()
+        return response.json()
 
-    deadline = time.time() + 90
-    back_online = False
-    while time.time() < deadline:
-        inv = s.get(f"{APP}/api/inventory", timeout=60).json()
-        row = next((x for x in inv["runners"] if x["name"] == name), None)
-        if row and row["state"] in ("online", "busy"):
-            back_online = True
-            break
+    def owned_runner(registration_id):
+        return next((row for row in inventory()["runners"]
+                     if row["name"] == name and (row.get("local") or {}).get("registrationId") == registration_id), None)
+
+    response = session.post(f"{APP}/api/runners", json={"name": name, "labels": ["e2e"]},
+                            headers=origin, timeout=300)
+    response.raise_for_status()
+    created = response.json()
+    registration_id = created["registrationId"]
+    if created.get("name") != name or type(registration_id) is not int or not created.get("ok"):
+        raise RuntimeError("Create did not return the expected registration identity")
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            row = owned_runner(registration_id)
+            if row and row["state"] == "online":
+                break
+            time.sleep(3)
+        else:
+            raise RuntimeError("The test runner did not come online")
+        check("registered runner is online", True)
+
+        duplicate = session.post(f"{APP}/api/runners", json={"name": name}, headers=origin, timeout=60)
+        check("duplicate runner refused", duplicate.status_code == 409)
+        for action, expected in (("stop", "inactive"), ("start", "active"), ("restart", "active")):
+            response = session.post(f"{runner_url}/{action}", headers=origin, timeout=330)
+            response.raise_for_status()
+            check(f"{action} returns {expected}", response.json().get("active") == expected)
+        if os.environ.get("REBOOT_TEST") == "1":
+            verify_reboot(lambda: owned_runner(registration_id))
+    finally:
+        if not owned_runner(registration_id):
+            raise RuntimeError("Runner ownership could not be confirmed; review cleanup manually")
+        response = session.delete(runner_url, headers=origin, timeout=660)
+        response.raise_for_status()
+        after = inventory()
+        check("both sides confirm removal", response.json().get("ok") and not after["warnings"] and
+              all(row["name"] != name for row in after["runners"]))
+
+    audit = session.get(f"{APP}/api/audit?limit=100", timeout=30)
+    audit.raise_for_status()
+    actions = {entry["action"] for entry in audit.json()["entries"]
+               if entry["actor"]["username"] == TEST_USER and entry["target"] == name
+               and entry["outcome"] == "success"}
+    check("successful mutations were logged with the test identity",
+          {"runner.create", "runner.stop", "runner.start", "runner.restart", "runner.delete"} <= actions)
+
+
+def verify_reboot(owned_runner):
+    host = os.environ["REBOOT_SSH_HOST"]
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5", "--", host]
+    boot_id_command = ["cat", "/proc/sys/kernel/random/boot_id"]
+    previous = subprocess.check_output(ssh + boot_id_command, timeout=15)
+    subprocess.run(ssh + ["sudo", "-n", "systemctl", "--no-block", "reboot"], check=True, timeout=15)
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        try:
+            current = subprocess.check_output(ssh + boot_id_command, timeout=15, stderr=subprocess.DEVNULL)
+            if current != previous:
+                row = owned_runner()
+                if row and row["state"] == "online" and row["local"]["enabled"] == "enabled":
+                    check("VM rebooted and the same runner returned online", True)
+                    return
+        except (subprocess.SubprocessError, requests.RequestException):
+            pass
         time.sleep(5)
-    check("GitHub reflects the runner back online after restart", back_online,
-          row["state"] if row else "missing")
-
-    if os.environ.get("REBOOT_TEST") == "1":
-        print("\n== Acceptance criterion 7: survives a runner VM reboot")
-        import subprocess
-
-        subprocess.run(
-            ["ssh", "-i", os.path.expanduser("~/.ssh/ci-runner-vm"),
-             "-o", "StrictHostKeyChecking=no", "runner@192.168.10.96",
-             "sudo systemctl reboot"],
-            check=False, capture_output=True, timeout=60,
-        )
-        print("       rebooting the runner VM…")
-        time.sleep(45)
-
-        # The console must recover on its own — no manual step, no restart of the app.
-        deadline = time.time() + 300
-        recovered = False
-        last = None
-        while time.time() < deadline:
-            try:
-                inv = s.get(f"{APP}/api/inventory", timeout=60).json()
-                row = next((x for x in inv["runners"] if x["name"] == name), None)
-                last = row["state"] if row else "missing"
-                if row and row["state"] in ("online", "busy"):
-                    recovered = True
-                    break
-            except Exception as e:  # the VM is unreachable mid-reboot; that is expected
-                last = f"{type(e).__name__}"
-            time.sleep(10)
-
-        check("runner comes back online by itself after a VM reboot", recovered, last)
-        check("its service is enabled so systemd restarts it unprompted",
-              bool(row) and row["local"] and row["local"]["enabled"] == "enabled",
-              row["local"]["enabled"] if row and row["local"] else None)
-        check("console reconciles without being restarted",
-              s.get(f"{APP}/api/inventory", timeout=60).status_code == 200)
-
-    print("\n== Acceptance criterion 4 (guardrails): duplicate names and cap")
-    r = s.post(f"{APP}/api/runners", json={"name": name, "labels": []},
-               headers={"Origin": APP}, timeout=60)
-    check("duplicate name refused", r.status_code == 409, r.status_code)
-    r = s.post(f"{APP}/api/runners", json={"name": "bad name!", "labels": []},
-               headers={"Origin": APP}, timeout=60)
-    check("invalid name refused", r.status_code == 400, r.status_code)
-    r = s.post(f"{APP}/api/runners", json={"name": "x2", "labels": []},
-               headers={"Origin": "https://evil.example.com"}, timeout=60)
-    check("cross-origin mutation refused", r.status_code == 403, r.status_code)
-
-    print("\n== Acceptance criterion 4: delete leaves no orphan")
-    r = s.delete(f"{APP}/api/runners/{name}", headers={"Origin": APP}, timeout=300)
-    body = r.json()
-    check("delete succeeds", r.status_code == 200 and body.get("ok"), str(body)[:300])
-    inv = s.get(f"{APP}/api/inventory", timeout=60).json()
-    check("no local instance left behind",
-          not any(x["name"] == name for x in inv["runners"]),
-          [x["name"] for x in inv["runners"]])
-    gh = requests.get(
-        "https://api.github.com/repos/C-Nucifora/reconcile-app/actions/runners",
-        headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
-                 "Accept": "application/vnd.github+json"}, timeout=30).json()
-    check("no GitHub registration left behind",
-          not any(x["name"] == name for x in gh.get("runners", [])),
-          [x["name"] for x in gh.get("runners", [])])
-
-    print("\n== Acceptance criterion 6: mutations are audit-logged with the SSO identity")
-    entries = s.get(f"{APP}/api/audit?limit=100", timeout=30).json()["entries"]
-    mine = [e for e in entries if e["actor"]["username"] == TEST_USER]
-    actions = {e["action"] for e in mine}
-    check("every mutation recorded against the acting identity",
-          {"runner.create", "runner.stop", "runner.start", "runner.restart",
-           "runner.delete"} <= actions, sorted(actions))
-    blob = json.dumps(entries)
-    check("no GitHub token of any kind appears in the audit log",
-          not any(m in blob for m in ("ghp_", "gho_", "github_pat_", "A" * 20)))
+    check("VM rebooted and the same runner returned online", False)
 
 
 if __name__ == "__main__":

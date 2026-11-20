@@ -17,21 +17,14 @@ import urllib.request
 
 BASE = os.environ["AUTHENTIK_URL"].rstrip("/") + "/api/v3"
 TOKEN = os.environ["AUTHENTIK_TOKEN"]
-REDIRECT_URI = os.environ.get(
-    "REDIRECT_URI", "https://ci-runners.christiannucifora.com/auth/callback"
-)
+PUBLIC_BASE = os.environ["AUTHENTIK_PUBLIC_URL"].rstrip("/")
+REDIRECT_URI = os.environ["REDIRECT_URI"]
 APP_SLUG = os.environ.get("APP_SLUG", "ci-runners")
 APP_NAME = os.environ.get("APP_NAME", "CI Runners")
 GROUP_NAME = os.environ.get("GROUP_NAME", "CI Runners")
 MEMBER_PKS = [p for p in os.environ.get("MEMBER_PKS", "").split(",") if p]
 
-# The Authentik instance presents a self-signed certificate on its HTTPS port and
-# is reached over the LAN by IP, so verification is disabled for this setup script
-# only. The application itself talks to Authentik over its public HTTPS name with
-# normal certificate validation.
-CTX = ssl.create_default_context()
-CTX.check_hostname = False
-CTX.verify_mode = ssl.CERT_NONE
+CTX = ssl.create_default_context(cafile=os.environ.get("CA_BUNDLE"))
 
 
 def call(method, path, body=None):
@@ -46,7 +39,7 @@ def call(method, path, body=None):
         },
     )
     try:
-        with urllib.request.urlopen(req, context=CTX) as res:
+        with urllib.request.urlopen(req, context=CTX, timeout=30) as res:
             raw = res.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -182,7 +175,7 @@ else:
 
 # ------------------------------------------------------------------- results
 
-issuer = f"{os.environ['AUTHENTIK_PUBLIC_URL'].rstrip('/')}/application/o/{APP_SLUG}/"
+issuer = f"{PUBLIC_BASE}/application/o/{APP_SLUG}/"
 print("\n--- values for the app's environment file ---")
 print(f"OIDC_ISSUER={issuer}")
 print(f"OIDC_CLIENT_ID={provider['client_id']}")

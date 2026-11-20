@@ -1,73 +1,97 @@
 #!/usr/bin/env bash
-# Builds locally and installs onto the control-plane host over SSH.
-#
-# Usage: deploy/deploy.sh <ssh-host>
-# The environment file and SSH key must already exist on the host; this script
-# never transmits secrets and never overwrites /etc/ci-runner-console.env.
-
+# Build the checked-out commit and activate it on the control-plane host.
 set -euo pipefail
 
-HOST=${1:?usage: deploy/deploy.sh <ssh-host>}
-APP_DIR=/opt/ci-runner-console
-SERVICE_USER=ciconsole
-
+host=${1:?usage: deploy/deploy.sh <ssh-host>}
 cd "$(dirname "$0")/.."
+[[ -z $(git status --porcelain) ]] || { echo "Deploy requires a clean checkout." >&2; exit 1; }
+build=$(git rev-parse HEAD)
+remote_stage=$(ssh -o BatchMode=yes "$host" 'sudo -n true && mktemp -d /tmp/crc-release.XXXXXXXX')
+[[ $remote_stage =~ ^/tmp/crc-release\.[a-zA-Z0-9]+$ ]]
+cleanup() { ssh -o BatchMode=yes "$host" "rm -rf -- $remote_stage" || true; }
+trap cleanup EXIT
 
-echo "== Building"
-npm run build
+BUILD_ID=$build npm run build
+printf '%s\n' "$build" > dist/BUILD_ID
+tar -czf - dist web/dist package.json package-lock.json deploy/ci-runner-console.service |
+  ssh -o BatchMode=yes "$host" "tar -xzf - -C $remote_stage"
 
-echo "== Staging"
-STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/web"
-cp -r dist "$STAGE/dist"
-cp -r web/dist "$STAGE/web/dist"
-cp package.json package-lock.json "$STAGE/"
-
-echo "== Uploading"
-ssh "$HOST" "rm -rf /tmp/crc-stage && mkdir -p /tmp/crc-stage"
-tar -C "$STAGE" -czf - . | ssh "$HOST" "tar -C /tmp/crc-stage -xzf -"
-scp -q deploy/ci-runner-console.service "$HOST:/tmp/crc-stage/ci-runner-console.service"
-
-echo "== Installing"
-ssh "$HOST" "sudo bash -s" <<REMOTE
+ssh -o BatchMode=yes "$host" "sudo -n bash -s -- $remote_stage $build" <<'REMOTE'
 set -euo pipefail
+staged=$1 build=$2
+app=/opt/ci-runner-console
+envfile=/etc/ci-runner-console.env
+unit=/etc/systemd/system/ci-runner-console.service
+[[ -f $envfile ]] || { echo "Missing $envfile" >&2; exit 1; }
+for tool in npm curl python3 flock systemd-run; do command -v "$tool" >/dev/null; done
+/usr/bin/node -e 'const [major, minor] = process.versions.node.split(".").map(Number);
+  if (!(major === 20 && minor >= 19 || major >= 22)) process.exit(1)' ||
+  { echo "/usr/bin/node must be Node.js 20.19 or 22+" >&2; exit 1; }
+exec 9>/run/lock/ci-runner-console-deploy
+flock 9
+chown root:root "$envfile"
+chmod 0600 "$envfile"
+origin=$(systemd-run --quiet --wait --pipe -p "EnvironmentFile=$envfile" /usr/bin/node -e '
+  let host = process.env.HOST || "0.0.0.0";
+  if (host === "0.0.0.0") host = "127.0.0.1";
+  if (host === "::") host = "::1";
+  if (host.includes(":")) host = "[" + host + "]";
+  const url = new URL("http://" + host + ":" + (process.env.PORT || "8080"));
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) process.exit(1);
+  console.log(url.origin);
+')
+id -u ciconsole >/dev/null 2>&1 ||
+  useradd --system --home-dir "$app" --shell /usr/sbin/nologin ciconsole
+install -d -o root -g ciconsole -m 0750 "$app" /etc/ci-runner-console
+install -d -o root -g ciconsole -m 0750 "$app/releases"
+install -d -o ciconsole -g ciconsole -m 0700 /var/lib/ci-runner-console
+release=$(mktemp -d "$app/releases/$build.XXXXXXXX")
+cp -r -- "$staged/dist" "$staged/web" "$staged/package.json" "$staged/package-lock.json" "$release/"
+(cd "$release" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+chgrp ciconsole "$release"
+chmod 0750 "$release"
 
-id -u $SERVICE_USER >/dev/null 2>&1 || \
-  useradd --system --home-dir $APP_DIR --shell /usr/sbin/nologin $SERVICE_USER
-
-install -d -o $SERVICE_USER -g $SERVICE_USER -m 0750 $APP_DIR
-install -d -o $SERVICE_USER -g $SERVICE_USER -m 0700 /var/lib/ci-runner-console
-install -d -o root -g $SERVICE_USER -m 0750 /etc/ci-runner-console
-
-rm -rf $APP_DIR/dist $APP_DIR/web
-cp -r /tmp/crc-stage/dist $APP_DIR/dist
-mkdir -p $APP_DIR/web
-cp -r /tmp/crc-stage/web/dist $APP_DIR/web/dist
-cp /tmp/crc-stage/package.json /tmp/crc-stage/package-lock.json $APP_DIR/
-
-cd $APP_DIR
-# Only runtime dependencies land on the host; the build already happened locally.
-npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
-
-chown -R $SERVICE_USER:$SERVICE_USER $APP_DIR
-
-install -o root -g root -m 0644 /tmp/crc-stage/ci-runner-console.service \
-  /etc/systemd/system/ci-runner-console.service
-rm -rf /tmp/crc-stage
-
-if [[ ! -f /etc/ci-runner-console.env ]]; then
-  echo "!! /etc/ci-runner-console.env is missing — create it from .env.example (root, 0600)" >&2
-  exit 1
-fi
-chown root:root /etc/ci-runner-console.env
-chmod 0600 /etc/ci-runner-console.env
-
+previous=$(readlink "$app/current" || true)
+backup=$(mktemp -d "$app/.rollback.XXXXXXXX")
+if [[ -f $unit ]]; then cp "$unit" "$backup/unit"; fi
+activating=false
+rollback() {
+  if [[ $activating == true ]]; then
+    if [[ -n $previous ]]; then
+      ln -s "$previous" "$backup/previous"
+      mv -Tf "$backup/previous" "$app/current"
+    else
+      rm -f "$app/current"
+    fi
+    if [[ -f $backup/unit ]]; then
+      install -m 0644 "$backup/unit" "$unit"
+      systemctl daemon-reload && systemctl restart ci-runner-console.service
+    else
+      systemctl disable --now ci-runner-console.service || true
+      rm -f "$unit"
+      systemctl daemon-reload
+    fi
+  fi
+  rm -rf "$backup"
+}
+trap rollback EXIT
+ln -s "$release" "$backup/current"
+activating=true
+mv -Tf "$backup/current" "$app/current"
+install -o root -g root -m 0644 "$staged/deploy/ci-runner-console.service" "$unit"
 systemctl daemon-reload
-systemctl enable ci-runner-console.service
 systemctl restart ci-runner-console.service
-sleep 2
-systemctl is-active ci-runner-console.service
+healthy=false
+for attempt in {1..20}; do
+  if curl -fsS --max-time 2 "$origin/healthz" |
+    python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("buildId") != sys.argv[1])' "$build"; then
+    healthy=true
+    break
+  fi
+  sleep 1
+done
+[[ $healthy == true ]] || { echo "Release failed readiness. Restoring previous release." >&2; exit 1; }
+systemctl enable ci-runner-console.service
+activating=false
+echo "Deployed $build"
 REMOTE
-
-echo "== Deployed"

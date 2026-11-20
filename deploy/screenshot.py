@@ -129,12 +129,10 @@ def main():
     user = e2e.ensure_test_user()
     try:
         s, _ = e2e.sign_in()
-        # Give the dashboard something interesting to show.
-        s.post(f"{APP}/api/runners", json={"name": "demo-runner", "labels": ["demo"]},
-               headers={"Origin": APP}, timeout=300)
         cookie = s.cookies.get("crc_session")
+        if not cookie:
+            raise RuntimeError("Sign-in did not issue a console session")
         asyncio.run(capture(cookie))
-        s.delete(f"{APP}/api/runners/demo-runner", headers={"Origin": APP}, timeout=300)
     finally:
         e2e.delete_test_user(user)
 

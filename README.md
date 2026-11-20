@@ -37,35 +37,24 @@ runners sharing one registration fight over jobs and corrupt each other's state.
 
 **The SSH key is the crown jewel**, so it is deliberately not a general-purpose key.
 
-The control plane's key is pinned in the VM's `authorized_keys` to a forced
-command:
+The console uses the dedicated `crc-control` SSH account. Its only managed
+authorized key is root-owned and restricted to the forced command. The helper
+accepts a bounded JSON argument list, enforces the configured GitHub target and
+runner group, and owns the systemd units and registration IDs. Each new runner
+executes under its own service account, outside the control account and without
+passwordless sudo or access to the host Docker socket. Use only trusted private
+workloads and enforce network isolation at the VM boundary.
 
-```
-command="/usr/local/sbin/ci-runner-ctl-ssh",no-agent-forwarding,no-port-forwarding,no-pty,... ssh-ed25519 AAAA...
-```
-
-That wrapper accepts a base64-encoded JSON argv array, rejects anything that is not
-a small flat array of strings, checks the first element against a fixed allowlist
-(`list`, `headroom`, `status`, `logs`, `start`, `stop`, `restart`, `create`,
-`remove`), and only then execs the real script. **There is no operation that passes
-arbitrary shell through from the UI**, and a fully compromised control plane still
-cannot get a shell, forward a port, or run anything off the list. Parameters are
-validated twice — in the wrapper and again in `ci-runner-ctl` — so a gap in one
-layer is not sufficient on its own.
-
-Other properties:
-
-- **Tokens travel on stdin**, never in argv, so registration and removal tokens
-  never appear in either host's process table. They are never logged and never
-  written to disk by us.
+- Short-lived tokens cross SSH on stdin and are supplied to the runner through
+  its supported input environment variable under the dedicated job account.
 - **The host key is pinned.** The runner VM sits on a flat LAN the control plane
   does not own, so trust-on-first-use is not good enough.
 - **Proxy identity headers are stripped on every request** (`X-Forwarded-User`,
   `X-authentik-*`, `X-Remote-User`, …) before any handler runs, and logged when
   seen. The app authenticates users itself over OIDC. This matters because it also
   listens on a LAN port that does not pass through the proxy.
-- **Every mutation is audit-logged** against the acting SSO identity, on failure as
-  well as success, to an append-only JSONL file.
+- **Privileged mutations require a durable audit intent** against the acting SSO
+  identity. The JSONL log records outcomes, with a journal fallback if writing the outcome fails.
 - **The control plane does not run on the runner VM**, and nothing on the runner VM
   can reach it. Do not assume the network enforces this for you: unless you have
   an egress policy on the runner VM, a job can reach anything the VM can, so keep
@@ -85,13 +74,16 @@ gets a row and the row names the disagreement:
 | `stopped` | Service is not running. systemd is authoritative here, so a deliberate stop never flashes up as a fault while GitHub catches up |
 | `disconnected` | Service **is** running locally but GitHub does not see it — the genuinely surprising case |
 | `no-service` | Registered with GitHub but no systemd unit, so it will not survive a reboot |
-| `orphan-github` | GitHub registration with nothing backing it on the VM |
+| `orphan-github` | External GitHub registration with no matching managed ID |
 | `orphan-local` | Registered instance on the VM that GitHub has no record of |
 | `unregistered` | An instance directory that was never registered |
+| `unknown` | GitHub state or registration ownership cannot be confirmed |
+| `failed` | systemd reports a failed service |
 
-Orphans on either side stay deletable — that is how they get cleaned up. If GitHub
-is unreachable the console says so and shows local state only, rather than
-accusing every runner of being an orphan.
+Only VM-owned runner IDs can be changed. Existing instances without a trusted
+ownership record and external GitHub registrations are shown read-only. The
+console checks the latest available job state before lifecycle operations, and
+blocks changes when GitHub is unavailable or reports a busy runner.
 
 ## Configuration
 
@@ -108,50 +100,53 @@ Nothing sensitive is in this repository.
 deploy/deploy.sh <host>
 ```
 
-Builds locally, ships only runtime dependencies, installs the systemd unit, and
-restarts. It never transmits secrets and refuses to run if the environment file is
-missing.
+The deploy script requires a clean checkout, Node.js 20.19 or 22+ on the
+control-plane host, and noninteractive deployment sudo. It stages a full
+release under `/opt/ci-runner-console/releases`, switches the `current` link,
+checks the running commit through `/healthz`, and restores the previous release
+if readiness fails.
 
-To prepare a runner VM:
-
-```bash
-scp vm/ci-runner-ctl vm/ci-runner-ctl-ssh vm/install-vm.sh runner@<vm>:/tmp/
-ssh runner@<vm> 'bash /tmp/install-vm.sh' < ~/.ssh/ci-runner-console.pub
-```
-
-That installs the allowlist, pins the control-plane key to the forced command,
-stages the pinned runner distribution (SHA-256 verified), and writes the cap to
-`/etc/ci-runner-ctl.conf`. It is idempotent.
-
-To create the Authentik application and provider:
+On the runner VM, copy the three files under `vm/` to a private directory
+and run the installer with sudo. Feed it the console's public SSH key.
 
 ```bash
-AUTHENTIK_URL=https://<authentik> AUTHENTIK_PUBLIC_URL=https://<public> \
-AUTHENTIK_TOKEN=<admin api token> MEMBER_PKS=<user pks> \
-python3 deploy/authentik-setup.py
+sudo REGISTRATION_URL=https://github.com/OWNER/REPO MAX_RUNNERS=3   bash ./install-vm.sh < console.pub
 ```
 
-## Verifying
+Match `REGISTRATION_URL` and optional `RUNNER_GROUP` to the console's GitHub
+scope. Keep the VM's existing cap during an upgrade. Set
+`RUNNER_VM_USER=crc-control` on the control plane after installing the new
+helper. Check that any earlier runner account has no broad sudo, SSH admin key,
+or Docker access before trusting the VM as isolated. Existing runners stay
+visible as read-only. Drain and replace each legacy registration in a
+maintenance window if the console needs to manage it.
 
-```bash
-AUTHENTIK_URL=... AUTHENTIK_TOKEN=... APP_URL=... GITHUB_TOKEN=... \
-  python3 deploy/e2e-check.py          # add REBOOT_TEST=1 to also reboot the VM
-```
+To configure Authentik, set `AUTHENTIK_URL`, `AUTHENTIK_PUBLIC_URL`, `AUTHENTIK_TOKEN`, and the exact
+`REDIRECT_URI`, then run `python3 deploy/authentik-setup.py`. For a deployment
+using an internal CA, set `CA_BUNDLE` to the PEM trust bundle.
 
-Signs in through Authentik as a temporary user (created and deleted per run) and
-exercises the whole lifecycle against the live deployment, including that forged
-proxy headers do not authenticate and that delete leaves no orphan on either side.
+## Verification and recovery
 
-`deploy/screenshot.py` renders the signed-in console in headless Chromium for light
-and dark mode, and fails if the app did not actually mount.
+Run `npm test`, `npm run typecheck` and `npm run build` locally. Use
+`deploy/e2e-check.py` against a disposable deployment with GitHub capacity for
+a temporary runner, using `AUTHENTIK_URL`, `AUTHENTIK_TOKEN`, `APP_URL` and an
+optional `CA_BUNDLE`. It creates a unique test user and runner. The optional
+`REBOOT_TEST=1` also requires an explicit `REBOOT_SSH_HOST` with a trusted host
+key. `deploy/screenshot.py` uses a temporary login and the existing inventory.
+
+Back up the control-plane environment and SSH key using encrypted off-host
+storage and ship the audit log off-host. If restoring the console, reinstall
+the previous release and environment, then check the runner VM trust and
+authenticated Settings checks. If rebuilding the VM, verify GitHub registrations
+and their ownership before removing stale registrations. Rotate lost credentials
+and reproduce the same target and group in the new VM configuration.
 
 ## The concurrency cap
 
 Enforced in two independent places: `RUNNER_CAP` in the app (which is what the UI
 reasons about) and `MAX_RUNNERS` in `/etc/ci-runner-ctl.conf` on the VM. Keep them
-in step; the VM's value is the backstop. Default is 3, which is a sensible ceiling
-for 4 vCPU / 12 GiB — the UI shows remaining headroom so you can see when it is
-optimistic.
+in step; the lower value is used. There is no separate console-side maximum. The default is 3. Size the cap using observed
+workload CPU, memory, and disk usage on the actual VM.
 
 ## GitHub credentials
 
