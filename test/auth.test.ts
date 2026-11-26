@@ -124,3 +124,24 @@ test('an over-long return path falls back to the dashboard', async (t) => {
   assert.equal((await app.inject(callbackFor(login))).headers.location, longest);
   assert.equal((await signIn(app, encodeURIComponent(`/${'a'.repeat(2048)}`))).headers.location, '/');
 });
+
+test('identity provider errors are shown only for this browser\'s own sign-in', async (t) => {
+  const app = await authApp();
+  t.after(() => app.close());
+  const forged = await app.inject({
+    method: 'GET',
+    url: '/auth/callback?error=access_denied&error_description=Re-verify%20your%20account%20at%20sso-verify.example',
+  });
+  assert.equal(forged.statusCode, 400);
+  assert.doesNotMatch(forged.body, /sso-verify/);
+
+  const request = callbackFor(await app.inject({ method: 'GET', url: '/auth/login' }));
+  const refused = await app.inject({
+    ...request,
+    url: `${request.url.replace('code=c', 'error=access_denied')}&error_description=Policy%20denied%20access`,
+  });
+  assert.equal(refused.statusCode, 400);
+  assert.match(refused.body, /Policy denied access/);
+  const binding = refused.cookies.find((c) => c.name.startsWith('crc_login'));
+  assert.ok(binding && binding.value === '', 'the used login binding is cleared');
+});

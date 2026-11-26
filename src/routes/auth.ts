@@ -52,13 +52,6 @@ export function registerAuthRoutes(
   app.get('/auth/callback', async (req, reply) => {
     const query = req.query as { code?: string; state?: string; error?: string; error_description?: string };
 
-    if (query.error) {
-      return reply
-        .code(400)
-        .type('text/html')
-        .send(loginErrorPage(new Error(query.error_description || query.error)));
-    }
-
     // The sealed cookie binds the login to the browser that started it.
     const pending =
       typeof query.state === 'string' ? loginStates.consume(query.state, req.cookies[LOGIN_COOKIE]) : null;
@@ -69,6 +62,14 @@ export function registerAuthRoutes(
         .code(400)
         .type('text/html')
         .send(loginErrorPage(new Error('This login link has expired or was already used.')));
+    }
+    // Checked only now: anyone can link here with error text of their choosing, but
+    // only the identity provider can answer this browser's own pending sign-in.
+    if (query.error) {
+      return reply
+        .code(400)
+        .type('text/html')
+        .send(loginErrorPage(new Error(query.error_description || query.error)));
     }
     if (!query.code) {
       return reply.code(400).type('text/html').send(loginErrorPage(new Error('No authorization code returned.')));
