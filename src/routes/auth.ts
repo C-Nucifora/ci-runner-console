@@ -5,6 +5,12 @@ import type { Config } from '../config.js';
 
 export const SESSION_COOKIE = 'crc_session';
 const LOGIN_COOKIE = 'crc_login';
+/**
+ * The return path travels inside the sealed login cookie, and browsers drop a
+ * cookie over 4096 bytes, which would fail the sign-in. A longer path falls back
+ * to the dashboard; the console's own links are far shorter.
+ */
+const MAX_RETURN_TO = 2048;
 
 export function registerAuthRoutes(
   app: FastifyInstance,
@@ -22,18 +28,19 @@ export function registerAuthRoutes(
     const query = req.query as { returnTo?: string };
     // Only ever redirect to a path on this origin. An absolute URL here would make
     // the login endpoint an open redirect.
-    const returnTo = sameOriginPath(query.returnTo, config.publicBaseUrl);
+    const target = sameOriginPath(query.returnTo, config.publicBaseUrl);
+    const returnTo = target.length <= MAX_RETURN_TO ? target : '/';
 
     try {
       const begun = await oidc.beginLogin();
-      const state = loginStates.create({
+      const { state, sealed } = loginStates.create({
         verifier: begun.verifier,
         nonce: begun.nonce,
         returnTo,
       });
       const url = new URL(begun.url);
       url.searchParams.set('state', state);
-      return reply.setCookie(LOGIN_COOKIE, state, {
+      return reply.setCookie(LOGIN_COOKIE, sealed, {
         path: '/auth/callback', httpOnly: true, sameSite: 'lax', secure: secureCookie, maxAge: 600,
       }).redirect(url.toString());
     } catch (err) {
@@ -52,9 +59,10 @@ export function registerAuthRoutes(
         .send(loginErrorPage(new Error(query.error_description || query.error)));
     }
 
-    const matchingBrowser = typeof query.state === 'string' && req.cookies[LOGIN_COOKIE] === query.state;
-    const pending = matchingBrowser ? loginStates.consume(query.state) : null;
-    if (matchingBrowser) reply.clearCookie(LOGIN_COOKIE, { path: '/auth/callback' });
+    // The sealed cookie binds the login to the browser that started it.
+    const pending =
+      typeof query.state === 'string' ? loginStates.consume(query.state, req.cookies[LOGIN_COOKIE]) : null;
+    if (pending) reply.clearCookie(LOGIN_COOKIE, { path: '/auth/callback' });
     if (!pending) {
       // Covers a replayed callback, an expired login, and a CSRF attempt alike.
       return reply

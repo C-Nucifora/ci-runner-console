@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export interface Identity {
   sub: string;
@@ -88,34 +88,47 @@ export class SessionStore {
 /**
  * Short-lived state for an in-flight OIDC login: the PKCE verifier, the CSRF state
  * value, the nonce, and where to send the user afterwards.
+ *
+ * None of it is held here. It is sealed with AES-256-GCM into the login cookie, so
+ * the unauthenticated /auth/login costs the server no memory however often it is
+ * called, the PKCE verifier stays confidential, and any tampering fails to open.
+ * The browser drops the cookie once the callback consumes it, and the identity
+ * provider accepts each authorization code only once.
  */
 export class LoginStateStore {
-  readonly #pending = new Map<
-    string,
-    { verifier: string; nonce: string; returnTo: string; expiresAt: number }
-  >();
+  readonly #key: Buffer;
 
-  create(data: { verifier: string; nonce: string; returnTo: string }): string {
-    this.#sweep();
+  constructor(secret: string) {
+    this.#key = Buffer.from(hkdfSync('sha256', secret, '', 'ci-runner-console login state', 32));
+  }
+
+  /** Returns a fresh CSRF state value and the sealed cookie value bound to it. */
+  create(data: { verifier: string; nonce: string; returnTo: string }): { state: string; sealed: string } {
     const state = randomBytes(32).toString('base64url');
-    this.#pending.set(state, { ...data, expiresAt: Date.now() + 10 * 60 * 1000 });
-    return state;
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    // The return path goes after the header verbatim, so its size is predictable.
+    const plain = `${JSON.stringify({ state, verifier: data.verifier, nonce: data.nonce, expiresAt })}\n${data.returnTo}`;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.#key, iv);
+    const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+    return { state, sealed: Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url') };
   }
 
-  /** Single-use: consuming a state value removes it, so a replayed callback fails. */
-  consume(state: string | undefined) {
-    if (!state) return null;
-    const entry = this.#pending.get(state);
-    if (!entry) return null;
-    this.#pending.delete(state);
-    if (entry.expiresAt <= Date.now()) return null;
-    return entry;
-  }
-
-  #sweep(): void {
-    const now = Date.now();
-    for (const [k, v] of this.#pending) {
-      if (v.expiresAt <= now) this.#pending.delete(k);
+  /** Opens a sealed login cookie, provided it is intact, unexpired and was issued for `state`. */
+  consume(state: string | undefined, sealed: string | undefined) {
+    if (!state || !sealed) return null;
+    const raw = Buffer.from(sealed, 'base64url');
+    if (raw.length <= 28) return null;
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', this.#key, raw.subarray(0, 12), { authTagLength: 16 });
+      decipher.setAuthTag(raw.subarray(12, 28));
+      const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
+      const split = plain.indexOf('\n');
+      const entry = JSON.parse(plain.slice(0, split)) as { state: string; verifier: string; nonce: string; expiresAt: number };
+      if (entry.state !== state || !(entry.expiresAt > Date.now())) return null;
+      return { verifier: entry.verifier, nonce: entry.nonce, returnTo: plain.slice(split + 1) };
+    } catch {
+      return null;
     }
   }
 }

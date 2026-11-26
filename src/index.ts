@@ -103,7 +103,7 @@ async function main() {
   });
 
   const sessions = new SessionStore(config.sessionSecret, config.sessionTtlSeconds);
-  const loginStates = new LoginStateStore();
+  const loginStates = new LoginStateStore(config.sessionSecret);
   const oidc = new OidcClient(config.oidc, `${config.publicBaseUrl}/auth/callback`);
   const credential = new PersonalAccessTokenCredential(config.github.token);
   const registry = createRegistry(config, credential);
