@@ -57,7 +57,7 @@ export class AuditLog {
       handle = await open(this.path, 'r');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw err;
+      throw new AuditUnavailableError('read', err);
     }
     const stream = handle.createReadStream({ autoClose: false });
     try {
@@ -72,10 +72,25 @@ export class AuditLog {
         }
       }
       return entries.reverse();
+    } catch (err) {
+      throw new AuditUnavailableError('read', err);
     } finally {
       stream.destroy();
       await handle.close();
     }
+  }
+}
+
+/** The audit file could not be used. Without a durable intent nothing privileged runs. */
+export class AuditUnavailableError extends Error {
+  constructor(operation: 'read' | 'written', cause: unknown) {
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+    super(
+      `The audit log cannot be ${operation} (${code ?? 'unknown error'}).` +
+        (operation === 'written' ? ' Runner changes are blocked until it is fixed.' : ''),
+      { cause },
+    );
+    this.name = 'AuditUnavailableError';
   }
 }
 
@@ -129,7 +144,11 @@ export async function audited<T>(
     params: ctx.params ?? {},
     requestId: ctx.requestId,
   };
-  await log.record({ ...event, at: new Date().toISOString(), outcome: 'pending', durationMs: 0 });
+  try {
+    await log.record({ ...event, at: new Date().toISOString(), outcome: 'pending', durationMs: 0 });
+  } catch (err) {
+    throw new AuditUnavailableError('written', err);
+  }
 
   async function outcome(status: 'success' | 'failure', err?: unknown) {
     const entry = {

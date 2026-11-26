@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { AuditLog, audited, recordRefusal, type AuditContext } from '../audit.js';
+import { AuditLog, AuditUnavailableError, audited, recordRefusal, type AuditContext } from '../audit.js';
 import type { Identity, SessionStore } from '../auth/session.js';
 import type { Config } from '../config.js';
 import type { GitHubCredential } from '../github/credentials.js';
@@ -419,6 +419,13 @@ export function registerApiRoutes(
     if (err instanceof GitHubApiError) {
       req.log.warn({ err: err.message, status: err.status }, 'GitHub API error');
       return reply.code(err.status === 401 ? 502 : err.status).send({ error: err.message, hint: err.hint });
+    }
+    if (err instanceof AuditUnavailableError) {
+      req.log.error({ err: err.message, cause: err.cause instanceof Error ? err.cause.message : err.cause }, 'audit log unavailable');
+      return reply.code(503).send({
+        error: err.message,
+        hint: 'Check AUDIT_LOG_PATH and the permissions and free space of its directory on the console host.',
+      });
     }
     if (err instanceof VmError) {
       // The helper explains most failures on stderr. It goes to the journal only.

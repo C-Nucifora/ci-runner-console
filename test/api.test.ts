@@ -219,3 +219,25 @@ test('a registration token echoed by the runner VM never reaches the journal', a
   assert.ok(!log.some((line) => line.includes('registration-token')), 'the token is not logged');
   assert.doesNotMatch(res.body, /registration-token/);
 });
+
+test('an unusable audit log is named as the reason privileged actions are blocked', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'file'), '');
+  let started = false;
+  const { inject } = await apiApp(t, {
+    registry: { listRunners: async () => [registration('r1', { status: 'offline' })] },
+    control: {
+      list: async () => [managed('r1', { active: 'inactive' })],
+      start: async (name: string) => { started = true; return { name, unit: 'u', active: 'active' }; },
+    },
+    auditLogPath: join(dir, 'file', 'audit.jsonl'),
+  });
+  const start = await inject('POST', '/api/runners/r1/start');
+  assert.equal(start.statusCode, 503);
+  assert.match(start.json().error, /audit log cannot be written/);
+  assert.equal(started, false, 'the action does not run without a durable intent');
+  const read = await inject('GET', '/api/audit');
+  assert.equal(read.statusCode, 503);
+  assert.match(read.json().error, /audit log cannot be read/);
+});
