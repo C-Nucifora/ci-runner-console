@@ -80,6 +80,21 @@ test('old installations are visible without granting management', async () => {
   assert.ok(view.runners.every((runner) => runner.protectedRunner && !runner.actions.delete));
 });
 
+test('a registration whose id was never recorded is not offered for deletion', async () => {
+  // The delete handler refuses these, because it cannot tell which GitHub
+  // registration the instance holds.
+  const [orphan] = (await inventory([], headroom, { ...local, registrationId: null })).runners;
+  assert.equal(orphan?.state, 'orphan-local');
+  assert.equal(orphan?.actions.delete, false);
+  assert.doesNotMatch(orphan?.detail ?? '', /delete it here/);
+  const [unregistered] = (await inventory([], headroom, { ...local, registered: false, registrationId: null })).runners;
+  assert.equal(unregistered?.state, 'unregistered');
+  assert.equal(unregistered?.actions.delete, true);
+  const [recorded] = (await inventory([], headroom, local)).runners;
+  assert.equal(recorded?.state, 'orphan-local');
+  assert.equal(recorded?.actions.delete, true);
+});
+
 test('failed services have a distinct state', async () => {
   const view = await inventory([remote], headroom, { ...local, active: 'failed' });
   assert.equal(view.runners[0]?.state, 'failed');

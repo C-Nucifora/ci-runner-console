@@ -99,7 +99,9 @@ function classify(
       state: 'orphan-local',
       detail:
         'This instance holds a registration on the VM but GitHub has no record of it. ' +
-        'It was most likely removed from the GitHub side; delete it here to clean up.',
+        (local.registrationId == null
+          ? 'Its registration ID was never recorded, so it cannot be removed from here. Review it on the VM.'
+          : 'It was most likely removed from the GitHub side; delete it here to clean up.'),
     };
   }
 
@@ -272,8 +274,9 @@ function makeView(
       start: canChange && hasUnit && !running && !!github && !!local?.registered,
       stop: canChange && hasUnit && running,
       restart: canChange && hasUnit && !!github && !!local?.registered,
-      // Unmanaged and ambiguous GitHub registrations stay read-only.
-      delete: canChange && !!local,
+      // Unmanaged and ambiguous GitHub registrations stay read-only, and so does a
+      // registered instance whose registration ID was never recorded.
+      delete: canChange && !!local && (local.registrationId != null || !local.registered),
     },
   };
 }
