@@ -9,9 +9,9 @@ import { AuditLog } from '../src/audit.js';
 import { SessionStore } from '../src/auth/session.js';
 import type { Config } from '../src/config.js';
 import type { GitHubCredential } from '../src/github/credentials.js';
-import type { RunnerRegistry } from '../src/github/registry.js';
+import type { GitHubRunner, RunnerRegistry } from '../src/github/registry.js';
 import { registerApiRoutes } from '../src/routes/api.js';
-import type { Headroom, RunnerVmControl } from '../src/vm/ctl.js';
+import type { Headroom, LocalInstance, RunnerVmControl } from '../src/vm/ctl.js';
 import { VmError } from '../src/vm/ssh.js';
 
 const publicBaseUrl = 'https://console.example';
@@ -22,6 +22,18 @@ const headroom: Headroom = {
   memory: { totalBytes: 1, availableBytes: 1 },
   disk: { totalBytes: 1, freeBytes: 1 },
 };
+
+function managed(name: string, extra: Partial<LocalInstance> = {}): LocalInstance {
+  return {
+    dir: `/opt/runners/${name}`, name, unit: `ci-runner-${name}.service`, registered: true, registrationId: 10,
+    managed: true, serviceInstalled: true, active: 'active', enabled: 'enabled', subState: 'running',
+    activeSince: null, legacy: false, ...extra,
+  };
+}
+
+function registration(name: string, extra: Partial<GitHubRunner> = {}): GitHubRunner {
+  return { id: 10, name, os: 'linux', status: 'online', busy: false, labels: [], ...extra };
+}
 
 /** The real API routes over stubbed GitHub and VM clients, signed in as `operator`. */
 async function apiApp(
@@ -91,4 +103,33 @@ test('a runner VM outage is reported as such, not as an internal error', async (
     assert.equal(res.statusCode, 502, `${method} ${url}`);
     assert.match(res.json().error, /^Cannot reach the runner VM: runner VM connection failed: connect ECONNREFUSED/);
   }
+});
+
+test('callers who are not signed in or not same-origin are refused while a mutation runs', async (t) => {
+  let entered!: () => void;
+  let release!: () => void;
+  const inFlight = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { app, inject, session } = await apiApp(t, {
+    registry: { listRunners: async () => { entered(); await gate; return [registration('r1', { status: 'offline' })]; } },
+    control: { list: async () => [managed('r1', { active: 'inactive' })] },
+  });
+  const running = inject('POST', '/api/runners/r1/start');
+  await inFlight;
+  for (const [method, url, payload] of [
+    ['POST', '/api/runners/r1/stop', undefined],
+    ['POST', '/api/runners', { name: 'r2' }],
+    ['DELETE', '/api/runners/r1', undefined],
+  ] as const) {
+    const request = { method, url, ...(payload ? { payload } : {}) };
+    const anonymous = await app.inject({ ...request, headers: { origin: publicBaseUrl } });
+    assert.equal(anonymous.statusCode, 401, `${method} ${url} without a session`);
+    const forged = await app.inject({ ...request, headers: { origin: publicBaseUrl }, cookies: { crc_session: 'forged.cookie' } });
+    assert.equal(forged.statusCode, 401, `${method} ${url} with a forged session`);
+    const crossOrigin = await app.inject({ ...request, headers: { origin: 'https://evil.example' }, cookies: { crc_session: session } });
+    assert.equal(crossOrigin.statusCode, 403, `${method} ${url} from another origin`);
+    assert.equal((await inject(method, url, payload)).statusCode, 409, `${method} ${url} from another operator`);
+  }
+  release();
+  assert.equal((await running).statusCode, 200);
 });

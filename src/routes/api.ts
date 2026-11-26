@@ -81,12 +81,18 @@ export function registerApiRoutes(
     }
   }
 
+  /**
+   * Runs one mutation at a time. The caller is authenticated and origin-checked
+   * before the lock, so a stranger is never told an operation is in progress.
+   */
   let mutationInProgress = false;
-  async function mutate<T>(operation: () => Promise<T>) {
+  async function mutate<T>(req: FastifyRequest, operation: (identity: Identity) => Promise<T>) {
+    const identity = requireIdentity(req);
+    requireSameOrigin(req);
     if (mutationInProgress) throw new HttpError(409, 'Another runner operation is in progress. Refresh before retrying.');
     mutationInProgress = true;
     try {
-      return await operation();
+      return await operation(identity);
     } finally {
       mutationInProgress = false;
     }
@@ -272,9 +278,7 @@ export function registerApiRoutes(
   });
 
   for (const action of ['start', 'stop', 'restart'] as const) {
-    app.post(`/api/runners/:name/${action}`, async (req) => mutate(async () => {
-      const identity = requireIdentity(req);
-      requireSameOrigin(req);
+    app.post(`/api/runners/:name/${action}`, async (req) => mutate(req, async (identity) => {
       const { name } = req.params as { name: string };
       if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
@@ -295,10 +299,7 @@ export function registerApiRoutes(
     }));
   }
 
-  app.post('/api/runners', async (req) => mutate(async () => {
-    const identity = requireIdentity(req);
-    requireSameOrigin(req);
-
+  app.post('/api/runners', async (req) => mutate(req, async (identity) => {
     const parsed = createRunnerBody.safeParse(req.body);
     if (!parsed.success) {
       throw new HttpError(400, parsed.error.issues[0]?.message ?? 'Invalid request');
@@ -351,9 +352,7 @@ export function registerApiRoutes(
     );
   }));
 
-  app.delete('/api/runners/:name', async (req) => mutate(async () => {
-    const identity = requireIdentity(req);
-    requireSameOrigin(req);
+  app.delete('/api/runners/:name', async (req) => mutate(req, async (identity) => {
     const { name } = req.params as { name: string };
     if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
