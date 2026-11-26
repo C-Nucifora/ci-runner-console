@@ -154,7 +154,13 @@ import json,sys,os
 d,n,u,active,enabled,substate,since,state = sys.argv[1:9]
 managed = d.startswith("/opt/runners/") and os.path.isfile(os.path.join(state,n,"owner"))
 registration = os.path.join(state,n,"registration")
-registration_id = int(open(registration).read()) if managed and os.path.isfile(registration) else None
+registration_id = None
+if managed and os.path.isfile(registration):
+    # An unreadable record leaves only this instance unverified, never the whole list.
+    try:
+        registration_id = int(open(registration).read())
+    except (OSError, ValueError):
+        registration_id = None
 # .credentials is the actual registration; .runner alone only records intent, and
 # treating the two as equivalent would merge a half-configured directory with a
 # real GitHub registration of the same name.
@@ -304,7 +310,10 @@ if type(agent) is int and 0 < agent < 2**53:
     print(agent)
 ' 9>&- 2>/dev/null || true)
   if [[ $id =~ ^[0-9]+$ ]]; then
-    printf '%s\n' "$id" > "$record/registration"
+    # Flushed and renamed into place, so a VM crash cannot leave an empty record.
+    { printf '%s\n' "$id" > "$record/registration.new" && sync -- "$record/registration.new" &&
+      mv -f -- "$record/registration.new" "$record/registration" && sync -- "$record"; } ||
+      die "the registration record could not be saved; the runner directory was retained"
   else
     die "GitHub registration could not be verified; the runner directory was retained"
   fi
