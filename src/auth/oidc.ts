@@ -49,7 +49,11 @@ export class OidcClient {
     for (const field of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
       if (!meta[field]) throw new OidcError(`OIDC discovery document is missing ${field}`);
     }
-    if (meta.issuer !== this.cfg.issuer) throw new OidcError('OIDC discovery issuer does not match configuration');
+    // The discovery URL is the same with or without a trailing slash on OIDC_ISSUER,
+    // so only that difference is tolerated here. Tokens must carry meta.issuer exactly.
+    if (typeof meta.issuer !== 'string' || meta.issuer.replace(/\/+$/, '') !== base) {
+      throw new OidcError(`OIDC discovery issuer ${meta.issuer} does not match configured ${this.cfg.issuer}`);
+    }
     this.#metadata = meta;
     this.#jwks = createRemoteJWKSet(new URL(meta.jwks_uri));
     return meta;
@@ -115,7 +119,7 @@ export class OidcClient {
 
     if (!this.#jwks) throw new OidcError('JWKS not initialised');
     const { payload } = await jwtVerify(tokens.id_token, this.#jwks, {
-      issuer: this.cfg.issuer,
+      issuer: meta.issuer,
       requiredClaims: ['sub', 'exp', 'iat'],
       audience: this.cfg.clientId,
     });
