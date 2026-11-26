@@ -21,7 +21,8 @@ export interface AuditEntry {
  * is left to logrotate.
  *
  * Nothing that reaches this file may contain a registration or removal token. The
- * call sites pass tokens separately from `params` for exactly that reason.
+ * call sites pass tokens separately from `params` for exactly that reason, and a
+ * failure records its error message, so error text must never include one either.
  */
 export class AuditLog {
   constructor(private readonly path: string) {}
@@ -103,21 +104,27 @@ export async function audited<T>(
   };
   await log.record({ ...event, at: new Date().toISOString(), outcome: 'pending', durationMs: 0 });
 
-  async function outcome(status: 'success' | 'failure') {
-    const entry = { ...event, outcome: status, at: new Date().toISOString(), durationMs: Date.now() - started };
+  async function outcome(status: 'success' | 'failure', err?: unknown) {
+    const entry = {
+      ...event,
+      outcome: status,
+      ...(err === undefined ? {} : { error: err instanceof Error ? err.message : String(err) }),
+      at: new Date().toISOString(),
+      durationMs: Date.now() - started,
+    };
     try {
       await log.record(entry);
-    } catch {
+    } catch (writeErr) {
       // Keep the original operation result. The durable intent can be matched
       // to the system journal if the audit file became unwritable mid-operation.
-      console.error('[audit] could not append operation outcome', entry);
+      console.error('[audit] could not append operation outcome', entry, writeErr instanceof Error ? writeErr.message : writeErr);
     }
   }
   let result: T;
   try {
     result = await fn();
   } catch (err) {
-    await outcome('failure');
+    await outcome('failure', err);
     throw err;
   }
   await outcome('success');
