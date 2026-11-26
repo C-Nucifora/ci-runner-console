@@ -1,5 +1,6 @@
 import type { GitHubRunner, RunnerRegistry } from './github/registry.js';
 import type { Headroom, LocalInstance, RunnerVmControl } from './vm/ctl.js';
+import { VmError } from './vm/ssh.js';
 
 /**
  * A runner exists in two places that can disagree. Rather than trusting either
@@ -163,9 +164,10 @@ export async function buildInventory(
   ]);
 
   if (localResult.status === 'rejected') {
-    throw new Error(
+    throw new VmError(
       `Cannot reach the runner VM: ${errText(localResult.reason)}. ` +
         'Inventory would be misleading without it, so nothing is shown.',
+      localResult.reason instanceof VmError ? localResult.reason.stderr : undefined,
     );
   }
 
