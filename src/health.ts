@@ -4,6 +4,7 @@ import type { Config } from './config.js';
 import type { GitHubCredential } from './github/credentials.js';
 import type { RunnerRegistry } from './github/registry.js';
 import type { RunnerVmControl } from './vm/ctl.js';
+import { parseHostKey } from './vm/hostkey.js';
 
 export interface HealthCheck {
   id: 'github' | 'runner-vm' | 'oidc';
@@ -188,9 +189,13 @@ async function checkOidc({ config }: { config: Config }): Promise<HealthCheck> {
 
 /** Same form `ssh-keygen -lf` prints, so it can be compared by eye. */
 export function hostKeyFingerprint(hostKey: string): string {
-  const parts = hostKey.trim().split(/\s+/);
-  const base64 = parts.length > 1 ? parts[1]! : parts[0]!;
-  const digest = createHash('sha256').update(Buffer.from(base64, 'base64')).digest('base64');
+  let blob: Buffer;
+  try {
+    blob = parseHostKey(hostKey).blob;
+  } catch {
+    return 'invalid host key';
+  }
+  const digest = createHash('sha256').update(blob).digest('base64');
   return `SHA256:${digest.replace(/=+$/, '')}`;
 }
 

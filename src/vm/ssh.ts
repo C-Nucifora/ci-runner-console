@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 import { Client } from 'ssh2';
 import type { Config } from '../config.js';
+import { parseHostKey } from './hostkey.js';
 
 export interface CtlResult {
   code: number;
@@ -33,12 +34,7 @@ export class RunnerVm {
 
   constructor(private readonly cfg: Config['vm']) {
     this.#privateKey = readFileSync(cfg.privateKeyPath);
-    const parts = cfg.hostKey.trim().split(/\s+/);
-    const base64 = parts.length > 1 ? parts[1]! : parts[0]!;
-    this.#expectedHostKey = Buffer.from(base64, 'base64');
-    if (this.#expectedHostKey.length === 0) {
-      throw new Error('RUNNER_VM_HOST_KEY did not parse as a base64 SSH host key');
-    }
+    this.#expectedHostKey = parseHostKey(cfg.hostKey).blob;
   }
 
   /**
