@@ -22,10 +22,7 @@ export function registerAuthRoutes(
     const query = req.query as { returnTo?: string };
     // Only ever redirect to a path on this origin. An absolute URL here would make
     // the login endpoint an open redirect.
-    const returnTo =
-      typeof query.returnTo === 'string' && /^\/[^/\\]/.test(query.returnTo)
-        ? query.returnTo
-        : '/';
+    const returnTo = sameOriginPath(query.returnTo, config.publicBaseUrl);
 
     try {
       const begun = await oidc.beginLogin();
@@ -98,6 +95,25 @@ export function registerAuthRoutes(
     const end = await oidc.endSessionUrl(config.publicBaseUrl).catch(() => null);
     return reply.send({ ok: true, endSessionUrl: end });
   });
+}
+
+/**
+ * Resolves `value` the way a browser resolves a Location header and keeps it only
+ * if it stays on this origin. Browsers drop tabs and newlines and read `\` as `/`
+ * before resolving, so `/<TAB>/evil.example` is really `//evil.example`; checking
+ * the raw string is not enough. The serialised result is plain ASCII, so it is
+ * also always a valid header value.
+ */
+function sameOriginPath(value: unknown, publicBaseUrl: string): string {
+  if (typeof value !== 'string' || !value.startsWith('/')) return '/';
+  try {
+    const base = new URL(publicBaseUrl);
+    const url = new URL(value, base);
+    if (url.origin === base.origin) return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    /* not a URL at all */
+  }
+  return '/';
 }
 
 function loginErrorPage(err: unknown): string {
