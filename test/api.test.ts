@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -38,7 +38,7 @@ function registration(name: string, extra: Partial<GitHubRunner> = {}): GitHubRu
 /** The real API routes over stubbed GitHub and VM clients, signed in as `operator`. */
 async function apiApp(
   t: TestContext,
-  deps: { registry?: Partial<RunnerRegistry>; control?: Partial<RunnerVmControl> } = {},
+  deps: { registry?: Partial<RunnerRegistry>; control?: Partial<RunnerVmControl>; auditLogPath?: string } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -73,7 +73,7 @@ async function apiApp(
       connectTimeoutMs: 1000, commandTimeoutMs: 1000,
     },
     runners: { cap: 3, defaultLabels: [], protectedNames: [] },
-    auditLogPath: join(dir, 'audit.jsonl'),
+    auditLogPath: deps.auditLogPath ?? join(dir, 'audit.jsonl'),
     pollIntervalMs: 15_000,
   } as unknown as Config;
   const audit = new AuditLog(config.auditLogPath);
@@ -132,4 +132,42 @@ test('callers who are not signed in or not same-origin are refused while a mutat
   }
   release();
   assert.equal((await running).statusCode, 200);
+});
+
+test('refused privileged attempts are recorded against the caller', async (t) => {
+  const { inject, audit } = await apiApp(t, {
+    registry: { listRunners: async () => [registration('busy', { id: 11, busy: true })] },
+    control: { list: async () => [managed('legacy', { managed: false, registrationId: null }), managed('busy', { registrationId: 11 })] },
+  });
+  for (const [method, url, payload, action, target, status] of [
+    ['POST', '/api/runners/legacy/stop', undefined, 'runner.stop', 'legacy', 403],
+    ['POST', '/api/runners/busy/restart', undefined, 'runner.restart', 'busy', 409],
+    ['DELETE', '/api/runners/legacy', undefined, 'runner.delete', 'legacy', 403],
+    ['POST', '/api/runners', { name: 'BUSY' }, 'runner.create', 'BUSY', 409],
+  ] as const) {
+    const res = await inject(method, url, payload);
+    assert.equal(res.statusCode, status, `${method} ${url}`);
+    const [entry] = await audit.tail(1);
+    assert.deepEqual(
+      { actor: entry?.actor.username, action: entry?.action, target: entry?.target, outcome: entry?.outcome, error: entry?.error },
+      { actor: 'operator', action, target, outcome: 'failure', error: res.json().error },
+      `${method} ${url}`,
+    );
+  }
+  assert.equal((await audit.tail()).length, 4, 'one entry per refusal');
+});
+
+test('a refusal is still reported as such when the audit log is unwritable', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'file'), '');
+  const journal = t.mock.method(console, 'error', () => undefined);
+  const { inject } = await apiApp(t, {
+    control: { list: async () => [managed('legacy', { managed: false, registrationId: null })] },
+    auditLogPath: join(dir, 'file', 'audit.jsonl'),
+  });
+  const res = await inject('POST', '/api/runners/legacy/stop');
+  assert.equal(res.statusCode, 403);
+  assert.equal(journal.mock.callCount(), 1);
+  assert.match(String(journal.mock.calls[0]?.arguments[0]), /refused operation/);
 });

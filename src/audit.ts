@@ -79,19 +79,46 @@ export class AuditLog {
   }
 }
 
+export interface AuditContext {
+  identity: Identity;
+  action: string;
+  target?: string | null;
+  params?: Record<string, unknown>;
+  requestId: string;
+}
+
+/**
+ * Records a privileged operation that was refused before it started, such as a
+ * change to a protected runner or a create beyond the cap, so the attempt is tied
+ * to the person who made it. Nothing was changed, so an unwritable audit file
+ * sends the entry to the system journal rather than masking the refusal.
+ */
+export async function recordRefusal(log: AuditLog, ctx: AuditContext, err: Error): Promise<void> {
+  const entry: AuditEntry = {
+    actor: { sub: ctx.identity.sub, username: ctx.identity.username, email: ctx.identity.email },
+    action: ctx.action,
+    target: ctx.target ?? null,
+    params: ctx.params ?? {},
+    requestId: ctx.requestId,
+    outcome: 'failure',
+    error: err.message,
+    at: new Date().toISOString(),
+    durationMs: 0,
+  };
+  try {
+    await log.record(entry);
+  } catch (writeErr) {
+    console.error('[audit] could not append refused operation', entry, writeErr instanceof Error ? writeErr.message : writeErr);
+  }
+}
+
 /**
  * Wraps a mutating operation so that it is recorded whether it succeeds or fails.
  * A failed privileged action is at least as interesting as a successful one.
  */
 export async function audited<T>(
   log: AuditLog,
-  ctx: {
-    identity: Identity;
-    action: string;
-    target?: string | null;
-    params?: Record<string, unknown>;
-    requestId: string;
-  },
+  ctx: AuditContext,
   fn: () => Promise<T>,
 ): Promise<T> {
   const started = Date.now();

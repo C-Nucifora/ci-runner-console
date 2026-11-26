@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { AuditLog, audited } from '../audit.js';
+import { AuditLog, audited, recordRefusal, type AuditContext } from '../audit.js';
 import type { Identity, SessionStore } from '../auth/session.js';
 import type { Config } from '../config.js';
 import type { GitHubCredential } from '../github/credentials.js';
@@ -103,6 +103,19 @@ export function registerApiRoutes(
     if (view.state === 'unknown') throw new HttpError(503, 'Runner ownership or GitHub state is unavailable.');
     if (view.github?.busy) throw new HttpError(409, 'This runner is executing a job.');
     return view;
+  }
+
+  /**
+   * Runs the checks that decide whether a privileged operation may start. A refusal
+   * is recorded against the caller; an operation that starts is recorded by `audited`.
+   */
+  async function eligible<T>(attempt: AuditContext, checks: () => T): Promise<T> {
+    try {
+      return checks();
+    } catch (err) {
+      if (err instanceof HttpError) await recordRefusal(audit, attempt, err);
+      throw err;
+    }
   }
 
   async function inventory() {
@@ -283,14 +296,17 @@ export function registerApiRoutes(
       if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
       const before = await inventory();
-      const view = verifiedRunner(before.runners, name);
-      if (!view.actions[action]) {
-        throw new HttpError(409, `${name} cannot be ${pastTense(action)} in its current state (${view.state}).`);
-      }
+      const attempt = { identity, action: `runner.${action}`, target: name, requestId: req.id };
+      await eligible(attempt, () => {
+        const view = verifiedRunner(before.runners, name);
+        if (!view.actions[action]) {
+          throw new HttpError(409, `${name} cannot be ${pastTense(action)} in its current state (${view.state}).`);
+        }
+      });
 
       return audited(
         audit,
-        { identity, action: `runner.${action}`, target: name, requestId: req.id },
+        attempt,
         async () => {
           const result = await control[action](name);
           return { ok: true, ...result };
@@ -311,32 +327,35 @@ export function registerApiRoutes(
       throw new HttpError(400, 'Combined labels must be valid and use at most 256 characters.');
     }
     const before = await inventory();
-    if (!before.cap.verified) throw new HttpError(503, 'Runner inventory or VM capacity could not be verified.');
-    if (!before.cap.canCreate) {
-      throw new HttpError(
-        409,
-        `This VM is already at its configured limit of ${before.cap.limit} runner instances.`,
-        'Raise RUNNER_CAP only if the VM has the CPU and memory to back it, or remove an existing runner first.',
-      );
-    }
-    if (before.runners.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
-      throw new HttpError(
-        409,
-        `A runner named ${name} already exists.`,
-        'Runner names must be unique — reusing one would take over the other runner\'s registration.',
-      );
-    }
+    const attempt = {
+      identity,
+      action: 'runner.create',
+      target: name,
+      // Deliberately records the labels but never the registration token.
+      params: { labels, scope: config.github.scope, target: registry.describe() },
+      requestId: req.id,
+    };
+    await eligible(attempt, () => {
+      if (!before.cap.verified) throw new HttpError(503, 'Runner inventory or VM capacity could not be verified.');
+      if (!before.cap.canCreate) {
+        throw new HttpError(
+          409,
+          `This VM is already at its configured limit of ${before.cap.limit} runner instances.`,
+          'Raise RUNNER_CAP only if the VM has the CPU and memory to back it, or remove an existing runner first.',
+        );
+      }
+      if (before.runners.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
+        throw new HttpError(
+          409,
+          `A runner named ${name} already exists.`,
+          'Runner names must be unique — reusing one would take over the other runner\'s registration.',
+        );
+      }
+    });
 
     return audited(
       audit,
-      {
-        identity,
-        action: 'runner.create',
-        target: name,
-        // Deliberately records the labels but never the registration token.
-        params: { labels, scope: config.github.scope, target: registry.describe() },
-        requestId: req.id,
-      },
+      attempt,
       async () => {
         const registration = await registry.createRegistrationToken();
         const created = await control.create({
@@ -357,7 +376,10 @@ export function registerApiRoutes(
     if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
     const before = await inventory();
-    const view = verifiedRunner(before.runners, name);
+    const view = await eligible(
+      { identity, action: 'runner.delete', target: name, requestId: req.id },
+      () => verifiedRunner(before.runners, name),
+    );
 
     return audited(
       audit,
