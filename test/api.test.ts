@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,8 +12,8 @@ import type { Config } from '../src/config.js';
 import type { GitHubCredential } from '../src/github/credentials.js';
 import type { GitHubRunner, RunnerRegistry } from '../src/github/registry.js';
 import { registerApiRoutes } from '../src/routes/api.js';
-import type { Headroom, LocalInstance, RunnerVmControl } from '../src/vm/ctl.js';
-import { VmError } from '../src/vm/ssh.js';
+import { RunnerVmControl, type Headroom, type LocalInstance } from '../src/vm/ctl.js';
+import { RunnerVm, VmError } from '../src/vm/ssh.js';
 
 const publicBaseUrl = 'https://console.example';
 
@@ -38,7 +39,13 @@ function registration(name: string, extra: Partial<GitHubRunner> = {}): GitHubRu
 /** The real API routes over stubbed GitHub and VM clients, signed in as `operator`. */
 async function apiApp(
   t: TestContext,
-  deps: { registry?: Partial<RunnerRegistry>; control?: Partial<RunnerVmControl>; auditLogPath?: string } = {},
+  deps: {
+    registry?: Partial<RunnerRegistry>;
+    control?: Partial<RunnerVmControl>;
+    auditLogPath?: string;
+    /** Collects the server's log lines. */
+    log?: string[];
+  } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -80,7 +87,8 @@ async function apiApp(
   const sessions = new SessionStore('x'.repeat(40), 3600);
   const session = sessions.create({ sub: 'uid', username: 'operator', email: null, name: null, groups: [] });
   const credential = { getToken: async () => 'token', describe: () => 'personal access token' } as GitHubCredential;
-  const app = Fastify();
+  const log = deps.log;
+  const app = log ? Fastify({ logger: { stream: { write: (line: string) => log.push(line) } } }) : Fastify();
   await app.register(cookie);
   registerApiRoutes(app, { config, sessions, registry, credential, control, audit });
   t.after(() => app.close());
@@ -170,4 +178,44 @@ test('a refusal is still reported as such when the audit log is unwritable', asy
   assert.equal(res.statusCode, 403);
   assert.equal(journal.mock.callCount(), 1);
   assert.match(String(journal.mock.calls[0]?.arguments[0]), /refused operation/);
+});
+
+/** A real RunnerVm client whose SSH transport is replaced by `run`. */
+async function vmClient(t: TestContext, run: RunnerVm['run']) {
+  const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { privateKey } = generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+    privateKeyEncoding: { type: 'sec1', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  await writeFile(join(dir, 'key'), privateKey, { mode: 0o600 });
+  const vm = new RunnerVm({
+    host: 'vm.example', port: 22, user: 'crc-control', privateKeyPath: join(dir, 'key'),
+    hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDQEqrVSvETxmhUwPEVYi2aCfP/S0kAU2zvksU79sSSK',
+    connectTimeoutMs: 1000, commandTimeoutMs: 1000,
+  });
+  t.mock.method(vm, 'run', run);
+  return new RunnerVmControl(vm);
+}
+
+test('the runner VM\'s own explanation of a failure reaches the journal', async (t) => {
+  const vm = await vmClient(t, async () => ({ code: 1, stdout: '', stderr: 'sudo: a password is required\n' }));
+  const log: string[] = [];
+  const { inject } = await apiApp(t, { control: { logs: vm.logs.bind(vm) }, log });
+  const res = await inject('GET', '/api/runners/r1/logs');
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.json().error, 'unexpected reply from runner VM (exit 1)');
+  assert.ok(log.some((line) => line.includes('sudo: a password is required')), 'stderr is logged');
+});
+
+test('a registration token echoed by the runner VM never reaches the journal', async (t) => {
+  const vm = await vmClient(t, async (_argv, secret) => ({ code: 1, stdout: '', stderr: `config.sh: token ${secret} was rejected\n` }));
+  const log: string[] = [];
+  const { inject } = await apiApp(t, { control: { create: vm.create.bind(vm) }, log });
+  const res = await inject('POST', '/api/runners', { name: 'r2' });
+  assert.equal(res.statusCode, 502);
+  assert.ok(log.some((line) => line.includes('config.sh: token [redacted] was rejected')), 'stderr is logged');
+  assert.ok(!log.some((line) => line.includes('registration-token')), 'the token is not logged');
+  assert.doesNotMatch(res.body, /registration-token/);
 });

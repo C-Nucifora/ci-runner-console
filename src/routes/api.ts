@@ -421,7 +421,8 @@ export function registerApiRoutes(
       return reply.code(err.status === 401 ? 502 : err.status).send({ error: err.message, hint: err.hint });
     }
     if (err instanceof VmError) {
-      req.log.warn({ err: err.message }, 'runner VM error');
+      // The helper explains most failures on stderr. It goes to the journal only.
+      req.log.warn({ err: err.message, stderr: err.stderr }, 'runner VM error');
       return reply.code(502).send({ error: err.message });
     }
     const status = (err as { statusCode?: number })?.statusCode;

@@ -118,7 +118,12 @@ export class RunnerVm {
 
   /** Runs an operation and parses its JSON reply, turning `{ok:false}` into an error. */
   async json<T>(argv: string[], stdinSecret?: string): Promise<T> {
-    const { code, stdout, stderr } = await this.run(argv, stdinSecret);
+    const reply = await this.run(argv, stdinSecret);
+    // The VM's output is logged on failure, so a token echoed back must not survive.
+    const redact = (text: string) => (stdinSecret ? text.split(stdinSecret).join('[redacted]') : text);
+    const { code } = reply;
+    const stdout = redact(reply.stdout);
+    const stderr = redact(reply.stderr);
     const trimmed = stdout.trim();
 
     let parsed: unknown;
