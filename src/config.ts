@@ -37,6 +37,8 @@ const schema = z.object({
     clientSecret: nonEmpty,
     /** If non-empty, the user must hold at least one of these Authentik groups. */
     allowedGroups: z.array(z.string()).default([]),
+    /** Deadline for each discovery or token request, so a hung provider fails the sign-in. */
+    requestTimeoutMs: z.coerce.number().int().positive().default(30_000),
   }),
 
   github: z.object({
@@ -48,6 +50,8 @@ const schema = z.object({
     /** Org runner group to place new runners in. Ignored for repo scope. */
     runnerGroup: z.string().trim().optional(),
     apiBaseUrl: z.string().url().default('https://api.github.com'),
+    /** Deadline for each GitHub request, body included, so a hung GitHub fails the call. */
+    requestTimeoutMs: z.coerce.number().int().positive().default(30_000),
   }),
 
   vm: z.object({
@@ -99,6 +103,7 @@ export function loadConfig(): Config {
       clientId: process.env.OIDC_CLIENT_ID,
       clientSecret: secret('OIDC_CLIENT_SECRET'),
       allowedGroups: list(process.env.OIDC_ALLOWED_GROUPS),
+      requestTimeoutMs: process.env.OIDC_REQUEST_TIMEOUT_MS,
     },
     github: {
       token: secret('GITHUB_TOKEN'),
@@ -107,6 +112,7 @@ export function loadConfig(): Config {
       repo: process.env.GITHUB_REPO,
       runnerGroup: process.env.GITHUB_RUNNER_GROUP,
       apiBaseUrl: process.env.GITHUB_API_BASE_URL,
+      requestTimeoutMs: process.env.GITHUB_REQUEST_TIMEOUT_MS,
     },
     vm: {
       host: process.env.RUNNER_VM_HOST,

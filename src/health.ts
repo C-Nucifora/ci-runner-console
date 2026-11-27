@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { Octokit } from '@octokit/rest';
 import type { Config } from './config.js';
 import type { GitHubCredential } from './github/credentials.js';
-import type { RunnerRegistry } from './github/registry.js';
+import { createOctokit, type RunnerRegistry } from './github/registry.js';
 import type { RunnerVmControl } from './vm/ctl.js';
 import { parseHostKey } from './vm/hostkey.js';
 
@@ -50,11 +49,11 @@ async function checkGitHub({
   ];
 
   try {
-    const octokit = new Octokit({
-      auth: await credential.getToken(),
-      baseUrl: config.github.apiBaseUrl,
-      userAgent: 'ci-runner-console',
-    });
+    const octokit = createOctokit(
+      await credential.getToken(),
+      config.github.apiBaseUrl,
+      config.github.requestTimeoutMs,
+    );
 
     const rate = await octokit.request('GET /rate_limit');
     const core = rate.data.resources.core;

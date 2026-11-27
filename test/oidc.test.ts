@@ -9,11 +9,22 @@ const keys = await generateKeyPair('RS256');
 const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
 
 /** A stand-in identity provider; `tokenIssuer` is the `iss` it puts in ID tokens. */
-function provider(t: TestContext, opts: { issuer?: string; tokenIssuer?: string } = {}) {
+function provider(t: TestContext, opts: { issuer?: string; tokenIssuer?: string; hangAt?: string } = {}) {
   let nonce = '';
-  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     const json = (body: unknown) => Response.json(body);
+    if (url === opts.hangAt) {
+      // Never answers; only the caller's own deadline can end the request. The timer
+      // stands in for the open socket that keeps a real server's event loop running.
+      return new Promise<Response>((_resolve, reject) => {
+        const socket = setTimeout(() => undefined, 5000);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(socket);
+          reject(init.signal?.reason);
+        });
+      });
+    }
     if (url === `${advertised}.well-known/openid-configuration`) {
       return json({
         issuer: opts.issuer ?? advertised,
@@ -39,7 +50,7 @@ function provider(t: TestContext, opts: { issuer?: string; tokenIssuer?: string 
   return {
     async signIn(issuer: string) {
       const client = new OidcClient(
-        { issuer, clientId: 'client', clientSecret: 'secret', allowedGroups: [] },
+        { issuer, clientId: 'client', clientSecret: 'secret', allowedGroups: [], requestTimeoutMs: 200 },
         'https://console.example/auth/callback',
       );
       const begun = await client.beginLogin();
@@ -68,4 +79,13 @@ test('an ID token from an issuer other than the advertised one is refused', asyn
 test('an ID token must carry exactly the advertised issuer', async (t) => {
   const idp = provider(t, { tokenIssuer: advertised.replace(/\/$/, '') });
   await assert.rejects(idp.signIn(advertised.replace(/\/$/, '')), /unexpected "iss" claim value/);
+});
+
+test('a hung identity provider fails the sign-in at the deadline', { timeout: 10_000 }, async (t) => {
+  for (const hangAt of [`${advertised}.well-known/openid-configuration`, 'https://idp.example/token']) {
+    await t.test(hangAt, async (t) => {
+      const idp = provider(t, { hangAt });
+      await assert.rejects(idp.signIn(advertised), (err) => err instanceof OidcError && /did not respond within 200 ms/.test(err.message));
+    });
+  }
 });

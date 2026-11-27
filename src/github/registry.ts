@@ -65,19 +65,55 @@ function wrap(err: unknown, action: string): never {
   throw err;
 }
 
+/**
+ * An Octokit whose every request, body included, must finish within `timeoutMs`
+ * (GITHUB_REQUEST_TIMEOUT_MS). Without a deadline, a GitHub that accepts the
+ * connection and never answers holds the inventory and the mutation lock for
+ * undici's 300 s defaults.
+ */
+export function createOctokit(token: string, apiBaseUrl: string, timeoutMs: number): Octokit {
+  return new Octokit({
+    auth: token,
+    baseUrl: apiBaseUrl,
+    userAgent: 'ci-runner-console',
+    request: { fetch: fetchWithin(timeoutMs) },
+  });
+}
+
+/**
+ * Reads the whole reply inside the deadline. Octokit would otherwise read the body
+ * itself, and it turns a body it cannot finish reading into empty data, which a
+ * runner list would take for "no runners".
+ */
+function fetchWithin(timeoutMs: number): typeof fetch {
+  return async (input, init) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+    try {
+      const res = await fetch(input, { ...init, signal });
+      const body = res.body ? await res.arrayBuffer() : null;
+      const copy = new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+      Object.defineProperty(copy, 'url', { value: res.url });
+      return copy;
+    } catch (err) {
+      if (deadline.aborted) {
+        throw new Error(`GitHub did not respond within ${timeoutMs} ms (GITHUB_REQUEST_TIMEOUT_MS)`, { cause: err });
+      }
+      throw err;
+    }
+  };
+}
+
 abstract class BaseRegistry implements RunnerRegistry {
   protected constructor(
     private readonly credential: GitHubCredential,
     private readonly apiBaseUrl: string,
+    private readonly requestTimeoutMs: number,
   ) {}
 
   /** A fresh client per call so a rotated or refreshed token takes effect immediately. */
   protected async client(): Promise<Octokit> {
-    return new Octokit({
-      auth: await this.credential.getToken(),
-      baseUrl: this.apiBaseUrl,
-      userAgent: 'ci-runner-console',
-    });
+    return createOctokit(await this.credential.getToken(), this.apiBaseUrl, this.requestTimeoutMs);
   }
 
   abstract listRunners(): Promise<GitHubRunner[]>;
@@ -114,8 +150,9 @@ export class RepoRunnerRegistry extends BaseRegistry {
     apiBaseUrl: string,
     private readonly owner: string,
     private readonly repo: string,
+    requestTimeoutMs: number,
   ) {
-    super(credential, apiBaseUrl);
+    super(credential, apiBaseUrl, requestTimeoutMs);
   }
 
   async listRunners(): Promise<GitHubRunner[]> {
@@ -184,8 +221,9 @@ export class OrgRunnerRegistry extends BaseRegistry {
     credential: GitHubCredential,
     apiBaseUrl: string,
     private readonly org: string,
+    requestTimeoutMs: number,
   ) {
-    super(credential, apiBaseUrl);
+    super(credential, apiBaseUrl, requestTimeoutMs);
   }
 
   async listRunners(): Promise<GitHubRunner[]> {
@@ -247,9 +285,9 @@ export class OrgRunnerRegistry extends BaseRegistry {
 }
 
 export function createRegistry(config: Config, credential: GitHubCredential): RunnerRegistry {
-  const { scope, owner, repo, apiBaseUrl } = config.github;
+  const { scope, owner, repo, apiBaseUrl, requestTimeoutMs } = config.github;
   if (scope === 'org') {
-    return new OrgRunnerRegistry(credential, apiBaseUrl, owner);
+    return new OrgRunnerRegistry(credential, apiBaseUrl, owner, requestTimeoutMs);
   }
-  return new RepoRunnerRegistry(credential, apiBaseUrl, owner, repo!);
+  return new RepoRunnerRegistry(credential, apiBaseUrl, owner, repo!, requestTimeoutMs);
 }

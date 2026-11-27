@@ -32,6 +32,7 @@ export class OidcClient {
       clientId: string;
       clientSecret: string;
       allowedGroups: string[];
+      requestTimeoutMs: number;
     },
     private readonly redirectUri: string,
   ) {}
@@ -41,11 +42,13 @@ export class OidcClient {
 
     const base = this.cfg.issuer.replace(/\/+$/, '');
     const url = `${base}/.well-known/openid-configuration`;
-    const res = await fetch(url, { headers: { accept: 'application/json' } });
-    if (!res.ok) {
-      throw new OidcError(`OIDC discovery failed at ${url}: HTTP ${res.status}`);
-    }
-    const meta = (await res.json()) as ProviderMetadata;
+    const meta = await this.#withinDeadline('The OIDC discovery endpoint', async (signal) => {
+      const res = await fetch(url, { headers: { accept: 'application/json' }, signal });
+      if (!res.ok) {
+        throw new OidcError(`OIDC discovery failed at ${url}: HTTP ${res.status}`);
+      }
+      return (await res.json()) as ProviderMetadata;
+    });
     for (const field of ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'] as const) {
       if (!meta[field]) throw new OidcError(`OIDC discovery document is missing ${field}`);
     }
@@ -97,24 +100,27 @@ export class OidcClient {
       code_verifier: verifier,
     });
 
-    const res = await fetch(meta.token_endpoint, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        accept: 'application/json',
-        authorization: `Basic ${Buffer.from(
-          `${encodeURIComponent(this.cfg.clientId)}:${encodeURIComponent(this.cfg.clientSecret)}`,
-        ).toString('base64')}`,
-      },
-      body,
+    const tokens = await this.#withinDeadline('The OIDC token endpoint', async (signal) => {
+      const res = await fetch(meta.token_endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+          authorization: `Basic ${Buffer.from(
+            `${encodeURIComponent(this.cfg.clientId)}:${encodeURIComponent(this.cfg.clientSecret)}`,
+          ).toString('base64')}`,
+        },
+        body,
+        signal,
+      });
+
+      if (!res.ok) {
+        // The response body can echo the code; report the status only.
+        throw new OidcError(`Token exchange failed: HTTP ${res.status}`);
+      }
+
+      return (await res.json()) as { id_token?: string };
     });
-
-    if (!res.ok) {
-      // The response body can echo the code; report the status only.
-      throw new OidcError(`Token exchange failed: HTTP ${res.status}`);
-    }
-
-    const tokens = (await res.json()) as { id_token?: string };
     if (!tokens.id_token) throw new OidcError('Token response contained no id_token');
 
     if (!this.#jwks) throw new OidcError('JWKS not initialised');
@@ -141,6 +147,19 @@ export class OidcClient {
     }
 
     return identity;
+  }
+
+  /** Runs one request, body included, under OIDC_REQUEST_TIMEOUT_MS, so a hung provider fails the sign-in. */
+  async #withinDeadline<T>(what: string, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const signal = AbortSignal.timeout(this.cfg.requestTimeoutMs);
+    try {
+      return await request(signal);
+    } catch (err) {
+      if (signal.aborted) {
+        throw new OidcError(`${what} did not respond within ${this.cfg.requestTimeoutMs} ms`, { cause: err });
+      }
+      throw err;
+    }
   }
 
   async endSessionUrl(postLogoutRedirect: string): Promise<string | null> {
