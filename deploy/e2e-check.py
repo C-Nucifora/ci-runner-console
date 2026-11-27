@@ -8,7 +8,8 @@ lifecycle: inventory, add, control, delete, cap enforcement and audit logging.
 The temporary user is created in the access group at the start and deleted at the
 end, so no lasting credential is introduced.
 
-Env: AUTHENTIK_URL, AUTHENTIK_TOKEN, APP_URL
+Env: AUTHENTIK_URL, AUTHENTIK_TOKEN, APP_URL. Optional: EXPECTED_REGISTRATION_URL, the
+runner VM's REGISTRATION_URL, to check the GitHub target the console manages.
 """
 import json
 import secrets
@@ -184,17 +185,31 @@ def run():
     response = s.get(f"{APP}/api/inventory", timeout=60)
     response.raise_for_status()
     inv = response.json()
-    check("target matches Settings", inv["target"] == me["target"])
-    check("external and legacy runners are protected",
-          all(not any(row["actions"].values()) for row in inv["runners"] if row["protectedRunner"]))
-    check("headroom reports real VM resources", inv["headroom"]["cpus"] > 0
-          and inv["headroom"]["memory"]["totalBytes"] > 0)
-    check("capacity reflects both caps",
-          inv["cap"]["limit"] == min(inv["headroom"]["cap"], me["cap"]))
+    check_inventory(inv, me)
     if not inv["cap"]["canCreate"]:
         raise RuntimeError("The test deployment needs verified capacity for one temporary runner")
 
     exercise_runner(s)
+
+
+def check_inventory(inv, me):
+    # The console reports its own target, so only an expected value can check it.
+    expected_target = os.environ.get("EXPECTED_REGISTRATION_URL")
+    if expected_target:
+        check("console manages the expected GitHub target",
+              inv["registrationUrl"] == expected_target, inv["registrationUrl"])
+    else:
+        print("  [SKIP] console target: set EXPECTED_REGISTRATION_URL to check it")
+    check("external and legacy runners are protected",
+          all(row["protectedRunner"] for row in inv["runners"]
+              if not row.get("local") or row["local"].get("legacy") or not row["local"].get("managed")))
+    check("protected runners offer no actions",
+          all(not any(row["actions"].values()) for row in inv["runners"] if row["protectedRunner"]))
+    check("headroom reports real VM resources", inv["headroom"]["cpus"] > 0
+          and inv["headroom"]["memory"]["totalBytes"] > 0)
+    # Without the VM's own headroom the console puts its own cap in its place.
+    check("capacity reflects both caps", inv["headroom"].get("managedProtocol") == 1
+          and inv["cap"]["limit"] == min(inv["headroom"]["cap"], me["cap"]))
 
 
 def exercise_runner(session):

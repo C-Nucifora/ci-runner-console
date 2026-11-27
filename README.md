@@ -137,7 +137,8 @@ using an internal CA, set `CA_BUNDLE` to the PEM trust bundle.
 Run `npm test`, `npm run typecheck` and `npm run build` locally. Use
 `deploy/e2e-check.py` against a disposable deployment with GitHub capacity for
 a temporary runner, using `AUTHENTIK_URL`, `AUTHENTIK_TOKEN`, `APP_URL` and an
-optional `CA_BUNDLE`. It creates a unique test user and runner. The optional
+optional `CA_BUNDLE`; set `EXPECTED_REGISTRATION_URL` to the VM's `REGISTRATION_URL`
+to also check the console's GitHub target. It creates a unique test user and runner. The optional
 `REBOOT_TEST=1` also requires an explicit `REBOOT_SSH_HOST` with a trusted host
 key. `deploy/screenshot.py` uses a temporary login and the existing inventory.
 
