@@ -113,3 +113,18 @@ test('logs are offered only where the runner\'s service is installed', async () 
   // The helper refuses logs for runners it does not manage.
   assert.equal((await inventory([remote], headroom, { ...local, managed: false, legacy: true })).runners[0]?.actions.logs, false);
 });
+
+test('a legacy runner registered under another name is not called an orphan', async () => {
+  const legacy = {
+    ...local, dir: '/opt/actions-runner', name: 'actions-runner', unit: 'actions.runner.o-r.ci-vm.service',
+    managed: false, registrationId: null, legacy: true,
+  };
+  const view = await inventory([{ ...remote, id: 5, name: 'ci-vm' }], headroom, legacy);
+  const row = view.runners.find((runner) => runner.name === 'actions-runner');
+  assert.equal(row?.state, 'unknown');
+  assert.doesNotMatch(row?.detail ?? '', /no record|delete it here/);
+  assert.equal(row?.protectedRunner, true);
+  // An unmanaged directory that was never registered is still reported as such.
+  const unregistered = await inventory([], headroom, { ...legacy, registered: false });
+  assert.equal(unregistered.runners[0]?.state, 'unregistered');
+});

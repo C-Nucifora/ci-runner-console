@@ -97,6 +97,16 @@ function classify(
           'It cannot pick up jobs.',
       };
     }
+    if (local.managed !== true) {
+      // Only registrations this console recorded can be matched, so a pre-existing
+      // runner's registration may well exist under another name.
+      return {
+        state: 'unknown',
+        detail:
+          'A runner set up before this console. It has no ownership record, so its GitHub ' +
+          'registration cannot be matched; it is shown read-only.',
+      };
+    }
     return {
       state: 'orphan-local',
       detail:
