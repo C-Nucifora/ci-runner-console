@@ -55,6 +55,9 @@ install -d -o root -g ciconsole -m 0750 "$app" /etc/ci-runner-console
 install -d -o root -g ciconsole -m 0750 "$app/releases"
 install -d -o ciconsole -g ciconsole -m 0700 /var/lib/ci-runner-console
 release=$(mktemp -d "$app/releases/$build.XXXXXXXX")
+# A release that never becomes current is removed again, however the deploy stops.
+released=false
+trap '[[ $released == true ]] || rm -rf -- "$release"' EXIT
 cp -r -- "$staged/dist" "$staged/web" "$staged/package.json" "$staged/package-lock.json" "$release/"
 (cd "$release" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
 chgrp ciconsole "$release"
@@ -88,6 +91,7 @@ rollback() {
     fi
   fi
   rm -rf "$backup"
+  [[ $released == true ]] || rm -rf -- "$release"
 }
 trap rollback EXIT
 ln -s "$release" "$backup/current"
@@ -114,5 +118,13 @@ done
 [[ $healthy == true ]] || { echo "Release failed readiness. Restoring previous release." >&2; exit 1; }
 systemctl enable ci-runner-console.service
 activating=false
+released=true
+# Keep the new release and the one it replaced, for a quick manual rollback. Older
+# and failed releases are removed; any older commit can be deployed again.
+for old in "$app"/releases/*; do
+  [[ -d $old && ! -L $old && ${old##*/} =~ ^[0-9a-f]{40,64}\.[A-Za-z0-9]{8}$ ]] || continue
+  [[ $old -ef $app/current || ( -n $previous && $old -ef $previous ) ]] && continue
+  rm -rf -- "$old" || echo "Could not remove the old release $old" >&2
+done
 echo "Deployed $build"
 REMOTE

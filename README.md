@@ -104,7 +104,9 @@ The deploy script requires a clean checkout, Node.js 22 or later on the
 control-plane host, and noninteractive deployment sudo. It stages a full
 release under `/opt/ci-runner-console/releases`, switches the `current` link,
 checks the running commit through `/healthz`, and restores the previous release
-if readiness fails.
+if readiness fails. A release that fails is removed again. After a successful
+deploy only the new release and the one it replaced are kept; deploy an older
+commit to go further back.
 
 On the runner VM, copy the three files under `vm/` to a private directory
 and run the installer with sudo. Feed it the console's public SSH key.
