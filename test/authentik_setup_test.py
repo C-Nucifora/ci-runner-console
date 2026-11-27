@@ -103,5 +103,17 @@ class ScopeMappings(unittest.TestCase):
         self.assertNotIn("openid", str(stopped.exception.code), "only the missing scope is named")
 
 
+class NameLookups(unittest.TestCase):
+    def test_a_rerun_finds_a_group_and_provider_whose_names_need_escaping(self):
+        name = "CI & Release Runners #1+"
+        fake = FakeAuthentik(
+            groups=[{"pk": "g1", "name": name}],
+            providers=[{"pk": 7, "name": f"Provider for {name}", "client_id": "client", "client_secret": "secret"}],
+        )
+        run_setup(fake, GROUP_NAME=name, APP_NAME=name)
+        self.assertEqual(fake.posted("/core/groups/"), [], "the existing group is reused")
+        self.assertEqual(fake.posted("/providers/oauth2/"), [], "the existing provider is updated, not duplicated")
+
+
 if __name__ == "__main__":
     unittest.main()

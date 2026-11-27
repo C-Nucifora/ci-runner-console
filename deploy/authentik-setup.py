@@ -13,6 +13,7 @@ import os
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = os.environ["AUTHENTIK_URL"].rstrip("/") + "/api/v3"
@@ -51,9 +52,15 @@ def first(results):
     return results[0] if results else None
 
 
+def named(path, name):
+    """The object at path with exactly this name; the name is escaped like any query value."""
+    results = call("GET", f"{path}?{urllib.parse.urlencode({'name': name})}")["results"]
+    return next((item for item in results if item["name"] == name), None)
+
+
 # ---------------------------------------------------------------- access group
 
-group = first(call("GET", f"/core/groups/?name={GROUP_NAME.replace(' ', '%20')}")["results"])
+group = named("/core/groups/", GROUP_NAME)
 if group is None:
     group = call("POST", "/core/groups/", {"name": GROUP_NAME, "is_superuser": False})
     print(f"created group {GROUP_NAME}")
@@ -112,7 +119,7 @@ if set(chosen) != wanted:
 mappings = [chosen[scope] for scope in sorted(wanted)]
 
 provider_name = f"Provider for {APP_NAME}"
-provider = first(call("GET", f"/providers/oauth2/?name={provider_name.replace(' ', '%20')}")["results"])
+provider = named("/providers/oauth2/", provider_name)
 
 payload = {
     "name": provider_name,
