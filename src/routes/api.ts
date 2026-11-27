@@ -61,6 +61,8 @@ export function registerApiRoutes(
   },
 ) {
   const { config, sessions, registry, credential, control, audit } = deps;
+  // Browsers send the serialised origin: lower-case scheme and host, no default port.
+  const publicOrigin = new URL(config.publicBaseUrl).origin;
 
   function requireIdentity(req: FastifyRequest): Identity {
     const identity = sessions.get(req.cookies[SESSION_COOKIE]);
@@ -76,7 +78,7 @@ export function registerApiRoutes(
   function requireSameOrigin(req: FastifyRequest): void {
     const origin = req.headers.origin;
     if (!origin) return; // same-origin fetches from some clients omit it entirely
-    if (origin !== config.publicBaseUrl) {
+    if (origin !== publicOrigin) {
       throw new HttpError(403, 'Cross-origin request refused');
     }
   }

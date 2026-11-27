@@ -10,7 +10,7 @@ import { registerAuthRoutes } from '../src/routes/auth.js';
 const publicBaseUrl = 'https://console.example';
 const secret = 'x'.repeat(40);
 
-async function authApp() {
+async function authApp(configuredBaseUrl = publicBaseUrl) {
   const oidc = {
     beginLogin: async () => ({ url: 'https://idp.example/authorize', verifier: 'v', nonce: 'n', state: '__STATE__' }),
     completeLogin: async () => ({ sub: 'uid', username: 'operator', email: null, name: null, groups: [] }),
@@ -19,7 +19,7 @@ async function authApp() {
   const app = Fastify();
   await app.register(cookie);
   registerAuthRoutes(app, {
-    config: { publicBaseUrl, sessionTtlSeconds: 3600 } as Config,
+    config: { publicBaseUrl: configuredBaseUrl, sessionTtlSeconds: 3600 } as Config,
     oidc: oidc as unknown as OidcClient,
     sessions: new SessionStore(secret, 3600),
     loginStates: new LoginStateStore(secret),
@@ -176,4 +176,17 @@ test('sign-ins started in several tabs of one browser all complete', async (t) =
   // A state that could not be a cookie name is refused, not turned into a 500.
   const malformed = await app.inject({ method: 'GET', url: '/auth/callback?code=c&state=a%3Bb%3D%2C%20c' });
   assert.equal(malformed.statusCode, 400);
+});
+
+test('a differently spelled PUBLIC_BASE_URL keeps cookies Secure and sign-out working', async (t) => {
+  for (const configured of ['HTTPS://console.example', 'https://Console.Example:443']) {
+    const app = await authApp(configured);
+    t.after(() => app.close());
+    const login = await app.inject({ method: 'GET', url: '/auth/login' });
+    assert.equal(login.cookies.find((c) => c.name.startsWith('crc_login'))?.secure, true, `${configured}: login binding`);
+    const callback = await app.inject(callbackFor(login));
+    assert.equal(callback.cookies.find((c) => c.name === 'crc_session')?.secure, true, `${configured}: session`);
+    const logout = await app.inject({ method: 'POST', url: '/auth/logout', headers: { origin: publicBaseUrl } });
+    assert.equal(logout.statusCode, 200, `${configured}: sign-out`);
+  }
 });

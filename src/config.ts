@@ -147,6 +147,15 @@ export function loadConfig(): Config {
   if (config.github.scope === 'repo' && config.github.runnerGroup) {
     throw new Error('GITHUB_RUNNER_GROUP is only meaningful when GITHUB_SCOPE=org');
   }
+  // The redirect URI is built from this value as written, but the Origin check and the
+  // Secure cookie flag use its parsed form, so it must be a plain http(s) address.
+  const base = new URL(config.publicBaseUrl);
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') {
+    throw new Error('PUBLIC_BASE_URL must be an https:// (or http://) address');
+  }
+  if (base.username || base.password || /[?#]/.test(config.publicBaseUrl)) {
+    throw new Error('PUBLIC_BASE_URL must not contain credentials, a query or a fragment');
+  }
   if (config.publicBaseUrl.endsWith('/')) {
     config.publicBaseUrl = config.publicBaseUrl.replace(/\/+$/, '');
   }

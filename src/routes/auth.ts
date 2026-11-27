@@ -28,7 +28,9 @@ export function registerAuthRoutes(
   },
 ) {
   const { config, oidc, sessions, loginStates } = deps;
-  const secureCookie = config.publicBaseUrl.startsWith('https://');
+  // Parsed, as a browser would: `HTTPS://Host:443` is the origin https://host.
+  const publicOrigin = new URL(config.publicBaseUrl).origin;
+  const secureCookie = new URL(config.publicBaseUrl).protocol === 'https:';
 
   app.get('/auth/login', async (req, reply) => {
     const query = req.query as { returnTo?: string };
@@ -101,7 +103,7 @@ export function registerAuthRoutes(
   });
 
   app.post('/auth/logout', async (req, reply) => {
-    if (req.headers.origin && req.headers.origin !== config.publicBaseUrl) {
+    if (req.headers.origin && req.headers.origin !== publicOrigin) {
       return reply.code(403).send({ error: 'Cross-origin request refused' });
     }
     const cookie = req.cookies[SESSION_COOKIE];

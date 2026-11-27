@@ -45,6 +45,8 @@ async function apiApp(
     auditLogPath?: string;
     /** Collects the server's log lines. */
     log?: string[];
+    /** PUBLIC_BASE_URL as configured; the browser still sends `publicBaseUrl` as its Origin. */
+    publicBaseUrl?: string;
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
@@ -70,7 +72,7 @@ async function apiApp(
     ...deps.control,
   } as unknown as RunnerVmControl;
   const config = {
-    publicBaseUrl,
+    publicBaseUrl: deps.publicBaseUrl ?? publicBaseUrl,
     sessionTtlSeconds: 3600,
     oidc: { issuer: 'https://idp.example/application/o/ci/', clientId: 'client', clientSecret: 'secret', allowedGroups: [] },
     github: { token: 'token', scope: 'repo', owner: 'example', repo: 'test', apiBaseUrl: 'https://api.github.com' },
@@ -240,4 +242,17 @@ test('an unusable audit log is named as the reason privileged actions are blocke
   const read = await inject('GET', '/api/audit');
   assert.equal(read.statusCode, 503);
   assert.match(read.json().error, /audit log cannot be read/);
+});
+
+test('the console\'s own pages are not refused because PUBLIC_BASE_URL is spelled differently', async (t) => {
+  for (const configured of ['https://Console.Example', 'https://console.example:443', 'HTTPS://console.example']) {
+    const { inject } = await apiApp(t, { publicBaseUrl: configured });
+    const res = await inject('POST', '/api/runners/r1/start');
+    assert.equal(res.statusCode, 404, `${configured}: ${res.body}`);
+  }
+  const { app, session } = await apiApp(t, { publicBaseUrl: 'https://Console.Example' });
+  for (const origin of ['https://evil.example', 'http://console.example', 'null']) {
+    const res = await app.inject({ method: 'POST', url: '/api/runners/r1/start', cookies: { crc_session: session }, headers: { origin } });
+    assert.equal(res.statusCode, 403, origin);
+  }
 });
