@@ -113,6 +113,20 @@ if readiness fails. A release that fails is removed again. After a successful
 deploy only the new release and the one it replaced are kept; deploy an older
 commit to go further back.
 
+To run it as a container instead, keep the audit log on a volume: it lives in
+`/var/lib/ci-runner-console` inside the container, and without a mount it is lost
+whenever the container is recreated, for example on every upgrade. The SSH key must
+be readable by the container's `node` user (uid 1000).
+
+```bash
+docker build --build-arg BUILD_ID=$(git rev-parse HEAD) -t ci-runner-console .
+docker run -d --name ci-runner-console --restart unless-stopped -p 8080:8080 \
+  --env-file /etc/ci-runner-console.env \
+  -v /etc/ci-runner-console/ssh-key:/etc/ci-runner-console/ssh-key:ro \
+  -v ci-runner-console-audit:/var/lib/ci-runner-console \
+  ci-runner-console
+```
+
 On the runner VM, copy the three files under `vm/` to a private directory
 and run the installer with sudo. Feed it the console's public SSH key. On a
 minimal image, first install the GitHub runner's own dependencies (its

@@ -18,3 +18,9 @@ test('the docs say how to make the console trust an internal CA', () => {
   assert.match(env, /^#NODE_EXTRA_CA_CERTS=/m);
   assert.match(readme, /NODE_EXTRA_CA_CERTS/);
 });
+
+test('the container keeps its audit log on a volume, and the README says to mount one', () => {
+  const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
+  assert.match(dockerfile, /^VOLUME \/var\/lib\/ci-runner-console$/m);
+  assert.match(readme, /-v [\w./-]+:\/var\/lib\/ci-runner-console\b/);
+});

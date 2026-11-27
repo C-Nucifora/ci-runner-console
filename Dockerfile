@@ -29,9 +29,11 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/web/dist ./web/dist
 
-# The audit log is the only path this process writes to.
+# The audit log is the only path this process writes to. Mount a named volume or
+# a host directory here (see the README); otherwise recreating the container loses it.
 RUN mkdir -p /var/lib/ci-runner-console \
  && chown -R node:node /var/lib/ci-runner-console /app
+VOLUME /var/lib/ci-runner-console
 
 USER node
 EXPOSE 8080
