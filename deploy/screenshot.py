@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 import websockets
@@ -33,6 +34,15 @@ def load_e2e():
     mod = importlib.util.module_from_spec(spec)
     exec(compile(src, path, "exec"), mod.__dict__)
     return mod
+
+
+def cookie_params(value):
+    """
+    The console's session cookie as the browser should hold it for APP. A browser never
+    sends a Secure cookie to an http:// page, as the console itself knows when it sets it.
+    """
+    secure = urllib.parse.urlsplit(APP).scheme == "https"
+    return {"name": "crc_session", "value": value, "url": APP + "/", "path": "/", "secure": secure, "httpOnly": True}
 
 
 class Cdp:
@@ -79,9 +89,9 @@ async def capture(session_cookie):
             cdp = Cdp(ws)
             await cdp.send("Network.enable")
             await cdp.send("Page.enable")
-            host = APP.split("://", 1)[1]
-            await cdp.send("Network.setCookie", name="crc_session", value=session_cookie,
-                           domain=host, path="/", secure=True, httpOnly=True)
+            stored = await cdp.send("Network.setCookie", **cookie_params(session_cookie))
+            if not stored.get("success", True):
+                raise SystemExit(f"the browser refused the console's session cookie for {APP}")
 
             for mode, page, label in (
                 ("light", "/", "runners"),
