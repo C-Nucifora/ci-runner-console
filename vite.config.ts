@@ -10,7 +10,8 @@ import react from '@vitejs/plugin-react';
  * served `immutable, max-age=1y`. A build id guarantees every deploy publishes
  * fresh URLs, so a poisoned entry can never survive a release.
  */
-const buildId = process.env.BUILD_ID ?? Date.now().toString(36);
+// An empty BUILD_ID (a container build without the build arg) counts as unset.
+const buildId = process.env.BUILD_ID || Date.now().toString(36);
 
 export default defineConfig({
   root: 'web',

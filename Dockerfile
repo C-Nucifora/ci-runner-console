@@ -10,7 +10,9 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY tsconfig.json vite.config.ts ./
 COPY src ./src
 COPY web ./web
-# A stable build id keeps asset URLs reproducible for a given image tag.
+# A stable build id keeps asset URLs reproducible for a given image tag, for example
+# docker build --build-arg BUILD_ID=$(git rev-parse HEAD) . Without one, each build
+# gets a fresh id from the build time.
 ARG BUILD_ID
 ENV BUILD_ID=${BUILD_ID}
 RUN npm run build
