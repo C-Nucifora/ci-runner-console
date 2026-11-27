@@ -4,7 +4,13 @@ import type { LoginStateStore, SessionStore } from '../auth/session.js';
 import type { Config } from '../config.js';
 
 export const SESSION_COOKIE = 'crc_session';
-const LOGIN_COOKIE = 'crc_login';
+/**
+ * Each pending sign-in has its own binding cookie, named after its state, so that
+ * sign-ins started in several tabs of one browser do not replace each other.
+ */
+const loginCookie = (state: string) => `crc_login_${state.slice(0, 16)}`;
+/** The shape of a state this server issues; nothing else may become a cookie name. */
+const LOGIN_STATE = /^[A-Za-z0-9_-]{16,}$/;
 /**
  * The return path travels inside the sealed login cookie, and browsers drop a
  * cookie over 4096 bytes, which would fail the sign-in. A longer path falls back
@@ -40,7 +46,7 @@ export function registerAuthRoutes(
       });
       const url = new URL(begun.url);
       url.searchParams.set('state', state);
-      return reply.setCookie(LOGIN_COOKIE, sealed, {
+      return reply.setCookie(loginCookie(state), sealed, {
         path: '/auth/callback', httpOnly: true, sameSite: 'lax', secure: secureCookie, maxAge: 600,
       }).redirect(url.toString());
     } catch (err) {
@@ -53,9 +59,9 @@ export function registerAuthRoutes(
     const query = req.query as { code?: string; state?: string; error?: string; error_description?: string };
 
     // The sealed cookie binds the login to the browser that started it.
-    const pending =
-      typeof query.state === 'string' ? loginStates.consume(query.state, req.cookies[LOGIN_COOKIE]) : null;
-    if (pending) reply.clearCookie(LOGIN_COOKIE, { path: '/auth/callback' });
+    const state = typeof query.state === 'string' && LOGIN_STATE.test(query.state) ? query.state : undefined;
+    const pending = state ? loginStates.consume(state, req.cookies[loginCookie(state)]) : null;
+    if (state && pending) reply.clearCookie(loginCookie(state), { path: '/auth/callback' });
     if (!pending) {
       // Covers a replayed callback, an expired login, and a CSRF attempt alike.
       return reply

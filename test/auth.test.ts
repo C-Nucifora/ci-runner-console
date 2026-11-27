@@ -145,3 +145,35 @@ test('identity provider errors are shown only for this browser\'s own sign-in', 
   const binding = refused.cookies.find((c) => c.name.startsWith('crc_login'));
   assert.ok(binding && binding.value === '', 'the used login binding is cleared');
 });
+
+test('sign-ins started in several tabs of one browser all complete', async (t) => {
+  const app = await authApp();
+  t.after(() => app.close());
+  for (const order of [[0, 1], [1, 0]]) {
+    // One browser, so every login's binding lands in the same cookie jar.
+    const jar = new Map<string, string>();
+    const keep = (res: Response) => {
+      for (const c of res.cookies) {
+        if (c.value === '') jar.delete(c.name);
+        else jar.set(c.name, c.value);
+      }
+    };
+    const tabs = [];
+    for (const returnTo of ['/', '/settings']) {
+      const login = await app.inject({ method: 'GET', url: `/auth/login?returnTo=${encodeURIComponent(returnTo)}` });
+      keep(login);
+      tabs.push({ returnTo, url: callbackFor(login).url });
+    }
+    for (const i of order) {
+      const { returnTo, url } = tabs[i]!;
+      const callback = await app.inject({ method: 'GET', url, cookies: Object.fromEntries(jar) });
+      keep(callback);
+      assert.equal(callback.statusCode, 302, `tab ${i} of order ${order}: ${callback.body}`);
+      assert.equal(callback.headers.location, returnTo);
+    }
+    assert.deepEqual([...jar.keys()], ['crc_session'], 'each binding is cleared once used');
+  }
+  // A state that could not be a cookie name is refused, not turned into a 500.
+  const malformed = await app.inject({ method: 'GET', url: '/auth/callback?code=c&state=a%3Bb%3D%2C%20c' });
+  assert.equal(malformed.statusCode, 400);
+});
