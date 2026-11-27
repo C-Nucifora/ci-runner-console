@@ -87,11 +87,11 @@ export function App() {
 
   /** Runs a mutation, reports it as a toast, and re-reads state either way. */
   const run = useCallback(
-    async (key: string, fn: () => Promise<unknown>, success: string) => {
+    async <T,>(key: string, fn: () => Promise<T>, success: string | ((result: T) => string)) => {
       setBusy(key);
       try {
-        await fn();
-        pushToast({ tone: 'good', message: success });
+        const result = await fn();
+        pushToast({ tone: 'good', message: typeof success === 'string' ? success : success(result) });
         return null;
       } catch (err) {
         pushToast({
@@ -193,7 +193,11 @@ export function App() {
               run(
                 `delete:${name}`,
                 () => api.remove(name),
-                `${name} removed from the VM and deregistered from GitHub.`,
+                // Only a runner GitHub still listed is deregistered there.
+                (result) =>
+                  result.deregistered
+                    ? `${name} removed from the VM and deregistered from GitHub.`
+                    : `${name} removed from the VM.`,
               )
             }
             onCreate={(name, labels) =>

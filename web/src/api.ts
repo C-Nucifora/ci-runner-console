@@ -63,7 +63,7 @@ export const api = {
     }),
 
   remove: (name: string) =>
-    request<{ ok: boolean }>(`/api/runners/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    request<{ ok: boolean; deregistered?: boolean }>(`/api/runners/${encodeURIComponent(name)}`, { method: 'DELETE' }),
 
   logout: () => request<{ endSessionUrl: string | null }>('/auth/logout', { method: 'POST' }),
 };

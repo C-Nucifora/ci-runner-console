@@ -406,7 +406,11 @@ export function registerApiRoutes(
         // Delete only the registration bound to this instance. Keep local recovery
         // information if the GitHub operation fails or cannot be confirmed.
         if (view.local?.serviceInstalled && view.local.active === 'active') await control.stop(name);
-        if (view.github && id === view.github.id) await registry.deleteRunner(id);
+        let deregistered = false;
+        if (view.github && id === view.github.id) {
+          await registry.deleteRunner(id);
+          deregistered = true;
+        }
         if (id != null && (await registry.listRunners()).some((runner) => runner.id === id)) {
           throw new HttpError(502, 'GitHub has not confirmed removal. Refresh and retry.');
         }
@@ -414,7 +418,7 @@ export function registerApiRoutes(
         if ((await control.list()).some((runner) => runner.dir === view.local?.dir)) {
           throw new HttpError(502, 'The VM has not confirmed removal. Refresh and retry.');
         }
-        return { ok: true };
+        return { ok: true, deregistered };
       },
     );
   }));

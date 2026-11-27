@@ -295,3 +295,26 @@ test('Settings shows the session lifetime as configured, however short', async (
     assert.equal(row?.value, shown, `${seconds} s`);
   }
 });
+
+test('a delete reports whether it deregistered the runner from GitHub', async (t) => {
+  for (const [instance, github, deregistered] of [
+    [managed('r1'), [registration('r1')], true],
+    // Never registered, so there is nothing on GitHub to remove.
+    [managed('r1', { registered: false, registrationId: null }), [], false],
+  ] as const) {
+    let instances: LocalInstance[] = [instance];
+    let registrations: GitHubRunner[] = [...github];
+    let deleted = 0;
+    const { inject } = await apiApp(t, {
+      control: { list: async () => instances, remove: async (name: string) => { instances = []; return { name }; } },
+      registry: {
+        listRunners: async () => registrations,
+        deleteRunner: async () => { deleted += 1; registrations = []; },
+      },
+    });
+    const res = await inject('DELETE', '/api/runners/r1');
+    assert.equal(res.statusCode, 200, res.body);
+    assert.deepEqual(res.json(), { ok: true, deregistered });
+    assert.equal(deleted, deregistered ? 1 : 0);
+  }
+});
