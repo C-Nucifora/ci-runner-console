@@ -18,13 +18,17 @@ control_home=/var/lib/ci-runner-control
 base=$(dirname "$(realpath "$0")")
 
 [[ $EUID == 0 ]] || { echo "Run this installer as root." >&2; exit 1; }
-[[ $REGISTRATION_URL =~ ^https://github\.com/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ ]]
-[[ $RUNNER_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $RUNNER_SHA256 =~ ^[0-9a-f]{64}$ ]]
-[[ $MAX_RUNNERS =~ ^[1-9][0-9]*$ ]]
-[[ -z $RUNNER_GROUP || $RUNNER_GROUP =~ ^[A-Za-z0-9._\ -]{1,64}$ ]]
-read -r key_type key_blob _
-[[ $key_type == ssh-* || $key_type == ecdsa-* ]]
-[[ $key_blob =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+[[ $REGISTRATION_URL =~ ^https://github\.com/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ ]] ||
+  { echo "REGISTRATION_URL must be https://github.com/OWNER or https://github.com/OWNER/REPO, with no trailing slash." >&2; exit 1; }
+[[ $RUNNER_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $RUNNER_SHA256 =~ ^[0-9a-f]{64}$ ]] ||
+  { echo "RUNNER_VERSION must look like 2.336.0 and RUNNER_SHA256 must be 64 lower-case hex digits." >&2; exit 1; }
+[[ $MAX_RUNNERS =~ ^[1-9][0-9]*$ ]] || { echo "MAX_RUNNERS must be a whole number of at least 1." >&2; exit 1; }
+[[ -z $RUNNER_GROUP || $RUNNER_GROUP =~ ^[A-Za-z0-9._\ -]{1,64}$ ]] ||
+  { echo "RUNNER_GROUP may use letters, digits, dot, dash, underscore and space, at most 64 characters." >&2; exit 1; }
+# A key file's last line may lack its newline, which makes read report end of input.
+read -r key_type key_blob _ || [[ -n ${key_type:-} ]] || key_type=''
+[[ ($key_type == ssh-* || $key_type == ecdsa-*) && ${key_blob:-} =~ ^[A-Za-z0-9+/]+={0,2}$ ]] ||
+  { echo "stdin must be the console's SSH public key: one line, as in its .pub file." >&2; exit 1; }
 key="$key_type $key_blob"
 
 stage=$(mktemp -d)
