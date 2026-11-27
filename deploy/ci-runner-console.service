@@ -20,11 +20,12 @@ EnvironmentFile=/etc/ci-runner-console.env
 
 Restart=always
 RestartSec=3
-# A stop or restart waits for runner operations in flight. A delete can make four VM
-# calls of up to RUNNER_VM_COMMAND_TIMEOUT_MS (180 s) and three GitHub requests of up
-# to GITHUB_REQUEST_TIMEOUT_MS (30 s), about 13 minutes at worst, so systemd's 90 s
-# default would cut it off. Raise this if you raise those timeouts.
-TimeoutStopSec=15min
+# A stop or restart waits for runner operations in flight. A delete can make two VM
+# calls that stop a runner (up to 6 minutes each), two others of up to
+# RUNNER_VM_COMMAND_TIMEOUT_MS (180 s) and three GitHub requests of up to
+# GITHUB_REQUEST_TIMEOUT_MS (30 s) in turn, about 20 minutes at worst, so systemd's
+# 90 s default would cut it off. Raise this if you raise those timeouts.
+TimeoutStopSec=25min
 
 # This process holds an SSH key that reaches a machine which executes CI code, so
 # it gets the smallest surface the application can still work in.

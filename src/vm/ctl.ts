@@ -1,5 +1,12 @@
 import { RunnerVm } from './ssh.js';
 
+/**
+ * The units the VM helper writes give a runner five minutes to stop
+ * (TimeoutStopSec=5min) and systemctl waits for that, so a call that stops a runner
+ * may take that long. It gets a minute more, or RUNNER_VM_COMMAND_TIMEOUT_MS if longer.
+ */
+const STOPPING_MS = 6 * 60_000;
+
 export interface LocalInstance {
   dir: string;
   name: string;
@@ -53,11 +60,11 @@ export class RunnerVmControl {
   }
 
   async stop(name: string) {
-    return this.vm.json<{ name: string; unit: string; active: string }>(['stop', name]);
+    return this.vm.json<{ name: string; unit: string; active: string }>(['stop', name], undefined, STOPPING_MS);
   }
 
   async restart(name: string) {
-    return this.vm.json<{ name: string; unit: string; active: string }>(['restart', name]);
+    return this.vm.json<{ name: string; unit: string; active: string }>(['restart', name], undefined, STOPPING_MS);
   }
 
   /** `registrationToken` is passed over stdin and is never logged or persisted. */
@@ -77,6 +84,6 @@ export class RunnerVmControl {
   }
 
   async remove(name: string) {
-    return this.vm.json<{ name: string }>(['remove', name]);
+    return this.vm.json<{ name: string }>(['remove', name], undefined, STOPPING_MS);
   }
 }

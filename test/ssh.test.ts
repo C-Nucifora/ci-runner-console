@@ -94,3 +94,19 @@ test('a VM that hangs up during the handshake fails the call at once, not at the
     assert.ok(Date.now() - started < 1500, `${when}: settled after ${Date.now() - started} ms`);
   }
 });
+
+test('a call given a longer allowance waits that long before timing out', async (t) => {
+  const client = vm(await keyFile(t, privateKey()), { connectTimeoutMs: 5000, commandTimeoutMs: 200 });
+  // A VM that sends its banner and then nothing more.
+  const connect = Client.prototype.connect;
+  t.mock.method(Client.prototype, 'connect', function (this: Client, config: ConnectConfig) {
+    const peer = new Duplex({ read() {}, write: (_chunk, _encoding, done) => done() });
+    peer.push('SSH-2.0-OpenSSH_9.9\r\n');
+    t.after(() => peer.destroy());
+    return connect.call(this, { ...config, sock: peer });
+  });
+  const started = Date.now();
+  await assert.rejects(client.run(['stop', 'r1'], undefined, 600), /operation timed out/);
+  const waited = Date.now() - started;
+  assert.ok(waited >= 550 && waited < 2000, `timed out after ${waited} ms`);
+});

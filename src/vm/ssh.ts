@@ -54,9 +54,10 @@ export class RunnerVm {
    * `argv` is sent as a base64 JSON array rather than a shell string, so there is
    * no quoting or word-splitting for a caller to abuse. `stdinSecret` (a short-lived
    * GitHub token) is written to the remote stdin so it never appears in the command
-   * line, in this host's process table, or in the VM's.
+   * line, in this host's process table, or in the VM's. `atLeastMs` lengthens the
+   * configured command timeout for an operation the VM may legitimately take longer over.
    */
-  async run(argv: string[], stdinSecret?: string): Promise<CtlResult> {
+  async run(argv: string[], stdinSecret?: string, atLeastMs = 0): Promise<CtlResult> {
     if (argv.length === 0) throw new VmError('no operation given');
     const payload = Buffer.from(JSON.stringify(argv), 'utf8').toString('base64');
 
@@ -78,7 +79,7 @@ export class RunnerVm {
 
       const commandTimer = setTimeout(() => {
         finish(() => reject(new VmError('runner VM operation timed out')));
-      }, this.cfg.commandTimeoutMs);
+      }, Math.max(this.cfg.commandTimeoutMs, atLeastMs));
 
       conn.on('ready', () => {
         ready = true;
@@ -142,8 +143,8 @@ export class RunnerVm {
   }
 
   /** Runs an operation and parses its JSON reply, turning `{ok:false}` into an error. */
-  async json<T>(argv: string[], stdinSecret?: string): Promise<T> {
-    const reply = await this.run(argv, stdinSecret);
+  async json<T>(argv: string[], stdinSecret?: string, atLeastMs?: number): Promise<T> {
+    const reply = await this.run(argv, stdinSecret, atLeastMs);
     // The VM's output is logged on failure, so a token echoed back must not survive.
     const redact = (text: string) => (stdinSecret ? text.split(stdinSecret).join('[redacted]') : text);
     const { code } = reply;
