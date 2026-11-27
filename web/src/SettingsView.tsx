@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
+import { auditKey } from './auditKey';
 import { Banner, Section } from './components';
 import { loadSettings } from './settingsLoader';
 import type { AuditEntry, HealthCheck, Me, SettingsGroup } from './types';
@@ -197,7 +198,7 @@ function AuditSection({ entries }: { entries: AuditEntry[] }) {
         ) : (
           <ul className="audit-list">
             {filtered.map((e) => (
-              <li key={`${e.at}-${e.requestId}`}>
+              <li key={auditKey(e)}>
                 <time dateTime={e.at}>{new Date(e.at).toLocaleString()}</time>
                 <span className="who">{e.actor.username}</span>
                 <span className="what">
