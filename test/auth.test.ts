@@ -158,7 +158,7 @@ test('sign-ins started in several tabs of one browser all complete', async (t) =
         else jar.set(c.name, c.value);
       }
     };
-    const tabs = [];
+    const tabs: { returnTo: string; url: string }[] = [];
     for (const returnTo of ['/', '/settings']) {
       const login = await app.inject({ method: 'GET', url: `/auth/login?returnTo=${encodeURIComponent(returnTo)}` });
       keep(login);
