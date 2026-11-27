@@ -75,3 +75,25 @@ test('a reply that stalls or breaks off part-way fails instead of reading as no 
     await assert.rejects(registry.listRunners(), expected, how);
   }
 });
+
+test('a rate-limited request is not blamed on missing permissions', async (t) => {
+  const reset = Math.floor(Date.UTC(2026, 10, 27, 14, 5) / 1000);
+  const replies: Array<[number, Record<string, string>, string, RegExp, RegExp]> = [
+    [403, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(reset) }, 'API rate limit exceeded for user ID 1.',
+      /rate limit.*resets at 14:05 UTC/, /administration rights/],
+    [429, { 'retry-after': '60' }, 'You have exceeded a secondary rate limit.', /rate limit.*retry in 60 s/, /administration rights/],
+    [403, {}, 'Resource not accessible by personal access token', /administration rights/, /rate limit/],
+  ];
+  for (const [status, headers, message, hint, notHint] of replies) {
+    const registry = await github(t, (_req, res) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers }).end(JSON.stringify({ message }));
+    });
+    await assert.rejects(registry.createRegistrationToken(), (err) => {
+      assert.ok(err instanceof GitHubApiError);
+      assert.equal(err.status, status);
+      assert.match(err.hint ?? '', hint, message);
+      assert.doesNotMatch(err.hint ?? '', notHint, message);
+      return true;
+    });
+  }
+});

@@ -48,7 +48,23 @@ export class GitHubApiError extends Error {
 function wrap(err: unknown, action: string): never {
   if (err instanceof RequestError) {
     let hint: string | undefined;
-    if (err.status === 403) {
+    // GitHub also answers an exhausted rate limit with 403, which is no permission problem.
+    const headers = err.response?.headers ?? {};
+    const retryAfter = Number(headers['retry-after']);
+    const reset = Number(headers['x-ratelimit-reset']);
+    const rateLimited =
+      err.status === 429 ||
+      (err.status === 403 &&
+        (String(headers['x-ratelimit-remaining']) === '0' || retryAfter > 0 || /rate limit/i.test(err.message)));
+    if (rateLimited) {
+      const when =
+        retryAfter > 0 ? `; retry in ${retryAfter} s`
+        : reset > 0 ? `; it resets at ${new Date(reset * 1000).toISOString().slice(11, 16)} UTC`
+        : '';
+      hint =
+        `GitHub's API rate limit for this credential has been reached${when}. ` +
+        'The quota is shared by everything that uses the same GitHub account.';
+    } else if (err.status === 403) {
       hint =
         'The credential lacks self-hosted runner administration rights on this target. ' +
         'For an org this is the "Self-hosted runners" organization permission, which only ' +
