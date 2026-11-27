@@ -20,14 +20,19 @@ human adds a second one by hand.
 
 ## Runner instances, not runner machines
 
-Each instance is its own directory (`/opt/runners/<name>`), its own registration,
-and its own systemd unit (`actions.runner.<scope>.<name>.service`). Each runs one
-job at a time, so N instances means N concurrent jobs.
+Each instance the console creates is its own directory (`/opt/runners/<name>`),
+its own registration, its own `crcjob_*` service account and its own systemd unit
+(`ci-runner-<name>.service`; read its log with `journalctl -u ci-runner-<name>.service`).
+Each runs one job at a time, so N instances means N concurrent jobs. A runner that
+predates the console, such as `/opt/actions-runner` with an `actions.runner.*.service`
+unit, is shown read-only.
 
-Instances share the VM's filesystem and Docker daemon, so **they are not isolated
-from one another**. The security boundary is the VM, and adding instances does not
-change it. That is acceptable here — one org's private repos, no public or fork
-workloads — but it should not be described as isolation.
+Console-created runners have no access to the host Docker daemon, so container
+jobs, service containers and Docker-based actions do not work on them. Instances
+still share the VM's kernel, network and shared directories such as `/tmp`, so
+**they are not isolated from one another**. The security boundary is the VM, and
+adding instances does not change it. That is acceptable here — one org's private
+repos, no public or fork workloads — but it should not be described as isolation.
 
 The console never copies a `.credentials` file between instances. Every instance
 runs `config.sh` fresh against its own short-lived registration token, because two
