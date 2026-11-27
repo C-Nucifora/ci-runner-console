@@ -3,9 +3,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Duplex } from 'node:stream';
 import { test, type TestContext } from 'node:test';
+import ssh2, { Client, type ConnectConfig, type ParsedKey } from 'ssh2';
+import { RunnerVmControl } from '../src/vm/ctl.js';
+import { RunnerVm, VmError } from '../src/vm/ssh.js';
 
 // vm/ci-runner-ctl runs as root on the runner VM, so it is never executed here.
 // Its embedded Python snippets are pure functions of their arguments and the state
@@ -458,4 +463,122 @@ test('only one change runs on the VM at a time, while reads carry on', async (t)
   await new Promise((resolve) => holder.once('exit', resolve));
   const stop = helperCopy.run(['stop', 'build-1'], '');
   assert.equal(stop.status, 0, `${stop.stdout} ${stop.stderr}`);
+});
+
+/**
+ * Two connected in-memory streams. Each chunk arrives on a later turn of the event
+ * loop, as from a socket; ssh2's key exchange fails if it arrives within the write.
+ */
+function streamPair(): [Duplex, Duplex] {
+  const sides: Duplex[] = [];
+  const side = (other: () => Duplex) => new Duplex({
+    read() {},
+    write(chunk, _encoding, done) {
+      setImmediate(() => {
+        other().push(chunk);
+        done();
+      });
+    },
+    final(done) {
+      setImmediate(() => {
+        other().push(null);
+        done();
+      });
+    },
+  });
+  sides.push(side(() => sides[1]!), side(() => sides[0]!));
+  return [sides[0]!, sides[1]!];
+}
+
+/**
+ * The console's own SSH client against the runner VM's entry point, in memory: an
+ * ssh2 server that, like sshd for the console's key, runs the forced command for each
+ * exec request, here with its sudo hand-off pointed at the sandboxed helper. The
+ * client reaches it over an in-memory stream pair, so no socket is ever opened.
+ */
+async function vmOverSsh(t: TestContext, helperCopy: Awaited<ReturnType<typeof sandboxedHelper>>) {
+  const handOff = 'exec sudo -n /usr/local/sbin/ci-runner-ctl "${ARGS[@]}"';
+  const wrapper = readFileSync(new URL('../vm/ci-runner-ctl-ssh', import.meta.url), 'utf8');
+  assert.equal(wrapper.split(handOff).length, 2, 'the forced command hands off through sudo once');
+  const forcedCommand = join(helperCopy.root, 'ci-runner-ctl-ssh');
+  await writeFile(forcedCommand, wrapper.replace(handOff, `exec bash '${join(helperCopy.root, 'ci-runner-ctl')}' "\${ARGS[@]}"`));
+
+  const hostKey = ssh2.utils.generateKeyPairSync('ed25519');
+  const consoleKey = ssh2.utils.generateKeyPairSync('ed25519');
+  const authorized = (ssh2.utils.parseKey(consoleKey.public) as ParsedKey).getPublicSSH();
+  await writeFile(join(helperCopy.root, 'console-key'), consoleKey.private, { mode: 0o600 });
+  const commands: string[] = [];
+
+  const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (client) => {
+    client.on('authentication', (ctx) => {
+      if (ctx.method === 'publickey' && ctx.key.data.equals(authorized)) ctx.accept();
+      else ctx.reject(['publickey']);
+    });
+    client.on('session', (acceptSession) => {
+      acceptSession().on('exec', (acceptExec, _reject, info) => {
+        commands.push(info.command);
+        const channel = acceptExec();
+        const child = spawn('bash', [forcedCommand], {
+          env: { PATH: `${join(helperCopy.root, 'bin')}:${process.env.PATH}`, SSH_ORIGINAL_COMMAND: info.command },
+        });
+        channel.pipe(child.stdin);
+        child.stdout.pipe(channel, { end: false });
+        child.stderr.pipe(channel.stderr, { end: false });
+        child.on('close', (code) => {
+          channel.exit(code ?? 255);
+          channel.end();
+        });
+      });
+    });
+  });
+  const connect = Client.prototype.connect;
+  t.mock.method(Client.prototype, 'connect', function (this: Client, config: ConnectConfig) {
+    const [consoleSide, vmSide] = streamPair();
+    sshd.injectSocket(vmSide as unknown as Socket);
+    return connect.call(this, { ...config, sock: consoleSide });
+  });
+  const vm = new RunnerVm({
+    host: 'vm.invalid', port: 22, user: 'crc-control', privateKeyPath: join(helperCopy.root, 'console-key'),
+    hostKey: hostKey.public, connectTimeoutMs: 5000, commandTimeoutMs: 20_000,
+  });
+  return { vm, control: new RunnerVmControl(vm), commands };
+}
+
+test('the console\'s requests reach the helper intact over SSH, and its replies come back as the console reads them', async (t) => {
+  const helperCopy = await sandboxedHelper(t, {
+    accounts: true,
+    configSh: [
+      'printf "%s\\n" "$@" > args',
+      'printf "%s" "$ACTIONS_RUNNER_INPUT_TOKEN" > token-seen',
+      'echo \'{"agentId": 77}\' > .runner',
+      'touch .credentials',
+    ].join('\n'),
+  });
+  await writeFile(join(helperCopy.root, 'bin', 'systemctl'), '#!/bin/sh\n[ "$1" = is-active ] && echo active\nexit 0\n', { mode: 0o755 });
+  const { vm, control, commands } = await vmOverSsh(t, helperCopy);
+
+  const headroom = await control.headroom();
+  assert.deepEqual({ managedProtocol: headroom.managedProtocol, cap: headroom.cap, instances: headroom.instances }, { managedProtocol: 1, cap: 3, instances: 0 });
+
+  // No extra labels travels as an empty argument, and the token only on stdin.
+  const created = await control.create({ name: 'build-1', labels: [], url: 'https://github.com/o/r', registrationToken: token.trim() });
+  const dir = join(helperCopy.root, 'opt/runners/build-1');
+  assert.deepEqual(created, { ok: true, name: 'build-1', dir, unit: 'ci-runner-build-1.service', active: 'active', registrationId: 77 });
+  assert.equal(readFileSync(join(dir, 'token-seen'), 'utf8'), token.trim());
+  assert.ok(!readFileSync(join(dir, 'args'), 'utf8').includes('--labels'), 'no labels were passed to config.sh');
+  assert.ok(commands.every((command) => !command.includes(token.trim()) && !Buffer.from(command, 'base64').toString().includes(token.trim())), 'the token never travels in the command');
+  await control.create({ name: 'build-2', labels: ['gpu', 'linux.x64'], url: 'https://github.com/o/r', registrationToken: token.trim() });
+  assert.match(readFileSync(join(helperCopy.root, 'opt/runners/build-2/args'), 'utf8'), /^--labels\ngpu,linux\.x64$/m);
+
+  const [listed] = await control.list();
+  assert.deepEqual(
+    { name: listed?.name, managed: listed?.managed, registered: listed?.registered, registrationId: listed?.registrationId, active: listed?.active },
+    { name: 'build-1', managed: true, registered: true, registrationId: 77, active: 'active' },
+  );
+
+  // The helper's refusals (exit 1, JSON on stdout) and the forced command's (exit 42,
+  // JSON on stderr) both reach the caller as the reason given.
+  await assert.rejects(control.start('ghost'), (err) => err instanceof VmError && err.message === 'no such runner instance: ghost');
+  await assert.rejects(vm.json(['shell']), (err) => err instanceof VmError && err.message === 'operation not permitted');
+  await assert.rejects(vm.json(['status', 'x'.repeat(257)]), (err) => err instanceof VmError && err.message === 'malformed request');
 });
