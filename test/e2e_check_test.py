@@ -149,5 +149,23 @@ class DuplicateCheck(unittest.TestCase):
         self.assertEqual(len(creates), 3, "the create, then the same name and its upper-case form")
 
 
+class FailedCreateCleanup(unittest.TestCase):
+    def setUp(self):
+        self.e2e = load_e2e()
+
+    def test_a_runner_left_by_a_failed_create_is_deleted(self):
+        console = FakeConsole(self.e2e, create_status=502)
+        with self.assertRaises(HTTPError):
+            self.e2e.exercise_runner(console)
+        self.assertIn(("DELETE", f"{self.e2e.APP}/api/runners/{console.name}"), console.calls)
+
+    def test_a_runner_the_console_cannot_delete_is_named_for_manual_cleanup(self):
+        console = FakeConsole(self.e2e, create_status=502, deletable=False)
+        with self.assertRaises(RuntimeError) as raised:
+            self.e2e.exercise_runner(console)
+        self.assertIn(console.name, str(raised.exception))
+        self.assertNotIn("DELETE", [method for method, _ in console.calls])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -228,14 +228,16 @@ def exercise_runner(session):
         return next((row for row in inventory()["runners"]
                      if row["name"] == name and (row.get("local") or {}).get("registrationId") == registration_id), None)
 
+    print(f"  temporary runner: {name}")
     response = session.post(f"{APP}/api/runners", json={"name": name, "labels": ["e2e"]},
                             headers=origin, timeout=300)
-    response.raise_for_status()
-    created = response.json()
-    registration_id = created["registrationId"]
-    if created.get("name") != name or type(registration_id) is not int or not created.get("ok"):
-        raise RuntimeError("Create did not return the expected registration identity")
+    registration_id = None
     try:
+        response.raise_for_status()
+        created = response.json()
+        registration_id = created["registrationId"]
+        if created.get("name") != name or type(registration_id) is not int or not created.get("ok"):
+            raise RuntimeError("Create did not return the expected registration identity")
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             row = owned_runner(registration_id)
@@ -258,13 +260,21 @@ def exercise_runner(session):
         if os.environ.get("REBOOT_TEST") == "1":
             verify_reboot(lambda: owned_runner(registration_id))
     finally:
-        if not owned_runner(registration_id):
-            raise RuntimeError("Runner ownership could not be confirmed; review cleanup manually")
-        response = session.delete(runner_url, headers=origin, timeout=660)
-        response.raise_for_status()
-        after = inventory()
-        check("both sides confirm removal", response.json().get("ok") and not after["warnings"] and
-              all(row["name"] != name for row in after["runners"]))
+        if type(registration_id) is int:
+            row = owned_runner(registration_id)
+            if not row:
+                raise RuntimeError(f"Ownership of runner {name} could not be confirmed; review cleanup manually")
+        else:
+            # A create that failed may still have provisioned part of the runner.
+            row = next((row for row in inventory()["runners"] if row["name"] == name), None)
+            if row and not row["actions"]["delete"]:
+                raise RuntimeError(f"Manual cleanup needed: the console cannot delete runner {name}")
+        if row:
+            response = session.delete(runner_url, headers=origin, timeout=660)
+            response.raise_for_status()
+            after = inventory()
+            check("both sides confirm removal", response.json().get("ok") and not after["warnings"] and
+                  all(row["name"] != name for row in after["runners"]))
 
     audit = session.get(f"{APP}/api/audit?limit=100", timeout=30)
     audit.raise_for_status()
