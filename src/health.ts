@@ -4,6 +4,7 @@ import type { GitHubCredential } from './github/credentials.js';
 import { createOctokit, type RunnerRegistry } from './github/registry.js';
 import type { RunnerVmControl } from './vm/ctl.js';
 import { parseHostKey } from './vm/hostkey.js';
+import { VmError } from './vm/ssh.js';
 
 export interface HealthCheck {
   id: 'github' | 'runner-vm' | 'oidc';
@@ -25,6 +26,8 @@ export async function runHealthChecks(deps: {
   credential: GitHubCredential;
   registry: RunnerRegistry;
   control: RunnerVmControl;
+  /** Receives the runner VM's own explanation of a failed check, for the journal only. */
+  log?: { warn(obj: object, msg: string): void };
 }): Promise<HealthCheck[]> {
   const [github, vm, oidc] = await Promise.all([
     checkGitHub(deps),
@@ -101,9 +104,11 @@ async function checkGitHub({
 async function checkRunnerVm({
   config,
   control,
+  log,
 }: {
   config: Config;
   control: RunnerVmControl;
+  log?: { warn(obj: object, msg: string): void };
 }): Promise<HealthCheck> {
   const facts = [
     {
@@ -128,6 +133,8 @@ async function checkRunnerVm({
       facts,
     };
   } catch (err) {
+    // The helper explains most failures on stderr. It goes to the journal only.
+    if (err instanceof VmError) log?.warn({ err: err.message, stderr: err.stderr }, 'runner VM health check failed');
     return {
       id: 'runner-vm',
       label: 'Runner VM',

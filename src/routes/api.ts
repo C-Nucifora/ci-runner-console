@@ -168,7 +168,7 @@ export function registerApiRoutes(
 
   app.get('/api/health', async (req) => {
     requireIdentity(req);
-    return { checks: await runHealthChecks({ config, credential, registry, control }) };
+    return { checks: await runHealthChecks({ config, credential, registry, control, log: req.log }) };
   });
 
   /**

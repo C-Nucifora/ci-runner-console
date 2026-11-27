@@ -7,6 +7,7 @@ import type { GitHubCredential } from '../src/github/credentials.js';
 import { GitHubApiError, type RunnerRegistry } from '../src/github/registry.js';
 import { runHealthChecks } from '../src/health.js';
 import type { Headroom, RunnerVmControl } from '../src/vm/ctl.js';
+import { VmError } from '../src/vm/ssh.js';
 
 test('the GitHub quota reset reads the same whatever time zone the server runs in', async (t) => {
   // The quota resets 30.5 minutes from now, at a whole second as GitHub reports it.
@@ -62,6 +63,7 @@ function checks(t: TestContext, opts: {
   replies?: Record<string, () => Response>;
   headroom?: Headroom | Error;
   listRunners?: () => Promise<unknown[]>;
+  log?: { warn(obj: object, msg: string): void };
 } = {}) {
   const reset = Math.floor(Date.now() / 1000) + 600;
   const replies: Record<string, () => Response> = {
@@ -92,6 +94,7 @@ function checks(t: TestContext, opts: {
         return opts.headroom ?? healthy;
       },
     } as unknown as RunnerVmControl,
+    log: opts.log,
   });
 }
 
@@ -144,6 +147,16 @@ test('each failing dependency is reported on its own, with the reason', async (t
       assert.match(results.find((check) => check.id === failing)?.detail ?? '', reason);
     });
   }
+  await t.test('a VM check that fails keeps the VM\'s own explanation for the journal, not the page', async (t) => {
+    const logged: object[] = [];
+    const [, vm] = await checks(t, {
+      headroom: new VmError('unexpected reply from runner VM (exit 1)', 'sudo: a password is required\n'),
+      log: { warn: (obj) => logged.push(obj) },
+    });
+    assert.equal(vm?.ok, false);
+    assert.equal(vm?.detail, 'unexpected reply from runner VM (exit 1)');
+    assert.deepEqual(logged, [{ err: 'unexpected reply from runner VM (exit 1)', stderr: 'sudo: a password is required\n' }]);
+  });
   await t.test('a fine-grained token, which advertises no scopes', async (t) => {
     const [github] = await checks(t, {
       replies: { 'https://api.github.test/rate_limit': () => Response.json({ resources: { core: { limit: 5000, remaining: 5000, reset: 0, used: 0 } }, rate: {} }) },
