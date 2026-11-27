@@ -47,6 +47,8 @@ async function apiApp(
     log?: string[];
     /** PUBLIC_BASE_URL as configured; the browser still sends `publicBaseUrl` as its Origin. */
     publicBaseUrl?: string;
+    /** RUNNER_CAP. */
+    cap?: number;
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
@@ -81,7 +83,7 @@ async function apiApp(
       hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDQEqrVSvETxmhUwPEVYi2aCfP/S0kAU2zvksU79sSSK',
       connectTimeoutMs: 1000, commandTimeoutMs: 1000,
     },
-    runners: { cap: 3, defaultLabels: [], protectedNames: [] },
+    runners: { cap: deps.cap ?? 3, defaultLabels: [], protectedNames: [] },
     auditLogPath: deps.auditLogPath ?? join(dir, 'audit.jsonl'),
     pollIntervalMs: 15_000,
   } as unknown as Config;
@@ -254,5 +256,26 @@ test('the console\'s own pages are not refused because PUBLIC_BASE_URL is spelle
   for (const origin of ['https://evil.example', 'http://console.example', 'null']) {
     const res = await app.inject({ method: 'POST', url: '/api/runners/r1/start', cookies: { crc_session: session }, headers: { origin } });
     assert.equal(res.statusCode, 403, origin);
+  }
+});
+
+test('a full VM names the limit that is actually binding', async (t) => {
+  for (const [consoleCap, vmCap, raise] of [
+    [3, 1, /^Raise MAX_RUNNERS in \/etc\/ci-runner-ctl\.conf on the runner VM /],
+    [1, 3, /^Raise RUNNER_CAP /],
+    [2, 2, /^Raise RUNNER_CAP and MAX_RUNNERS /],
+  ] as const) {
+    const full = Math.min(consoleCap, vmCap);
+    const { inject } = await apiApp(t, {
+      cap: consoleCap,
+      control: {
+        list: async () => Array.from({ length: full }, (_, i) => managed(`r${i}`, { registrationId: 10 + i })),
+        headroom: async () => ({ ...headroom, cap: vmCap, instances: full, remaining: 0 }),
+      },
+    });
+    const res = await inject('POST', '/api/runners', { name: 'new-runner' });
+    assert.equal(res.statusCode, 409, `console ${consoleCap}, VM ${vmCap}`);
+    assert.match(res.json().hint, raise, `console ${consoleCap}, VM ${vmCap}`);
+    if (full === 1) assert.match(res.json().error, /limit of 1 runner instance\./);
   }
 });

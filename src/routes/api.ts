@@ -339,10 +339,16 @@ export function registerApiRoutes(
     await eligible(attempt, () => {
       if (!before.cap.verified) throw new HttpError(503, 'Runner inventory or VM capacity could not be verified.');
       if (!before.cap.canCreate) {
+        // The lower of the console's cap and the VM's own cap is the one in force.
+        const vmCap = 'MAX_RUNNERS in /etc/ci-runner-ctl.conf on the runner VM';
+        const raise =
+          before.headroom.cap < config.runners.cap ? vmCap
+          : config.runners.cap < before.headroom.cap ? 'RUNNER_CAP'
+          : `RUNNER_CAP and ${vmCap}`;
         throw new HttpError(
           409,
-          `This VM is already at its configured limit of ${before.cap.limit} runner instances.`,
-          'Raise RUNNER_CAP only if the VM has the CPU and memory to back it, or remove an existing runner first.',
+          `This VM is already at its configured limit of ${before.cap.limit} runner ${before.cap.limit === 1 ? 'instance' : 'instances'}.`,
+          `Raise ${raise} only if the VM has the CPU and memory to back it, or remove an existing runner first.`,
         );
       }
       if (before.runners.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
