@@ -10,35 +10,11 @@ import { LoginStateStore, SessionStore } from './auth/session.js';
 import { loadConfig } from './config.js';
 import { PersonalAccessTokenCredential } from './github/credentials.js';
 import { createRegistry } from './github/registry.js';
+import { stripIdentityHeaders } from './identity-headers.js';
 import { registerApiRoutes } from './routes/api.js';
 import { registerAuthRoutes, SESSION_COOKIE } from './routes/auth.js';
 import { RunnerVmControl } from './vm/ctl.js';
 import { RunnerVm } from './vm/ssh.js';
-
-/**
- * Headers a reverse proxy might use to assert an identity. This application
- * authenticates users itself over OIDC and must never read these, but it also
- * listens on a LAN port that is reachable without passing through the proxy — so
- * anyone on the LAN could otherwise set them. They are stripped on the way in,
- * before any handler can see them.
- */
-const IDENTITY_HEADERS = [
-  'x-forwarded-user',
-  'x-forwarded-email',
-  'x-forwarded-preferred-username',
-  'x-forwarded-groups',
-  'x-authentik-username',
-  'x-authentik-email',
-  'x-authentik-name',
-  'x-authentik-uid',
-  'x-authentik-groups',
-  'x-authentik-entitlements',
-  'x-remote-user',
-  'remote-user',
-  'x-auth-request-user',
-  'x-auth-request-email',
-  'x-auth-request-groups',
-];
 
 async function main() {
   const config = loadConfig();
@@ -73,23 +49,7 @@ async function main() {
 
   await app.register(cookie);
 
-  app.addHook('onRequest', async (req) => {
-    let stripped: string[] = [];
-    for (const header of IDENTITY_HEADERS) {
-      if (header in req.headers) {
-        delete req.headers[header];
-        stripped.push(header);
-      }
-    }
-    if (stripped.length > 0) {
-      // Nothing legitimate sets these against this app. Seeing one means either a
-      // misconfigured proxy or someone probing for header-trust.
-      req.log.warn(
-        { headers: stripped, ip: req.ip },
-        'stripped proxy identity headers; this app authenticates via OIDC and never trusts them',
-      );
-    }
-  });
+  stripIdentityHeaders(app);
 
   app.addHook('onSend', async (_req, reply, payload) => {
     reply.header('x-content-type-options', 'nosniff');
