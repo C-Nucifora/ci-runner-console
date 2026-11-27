@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
-import { GitHubApiError, RepoRunnerRegistry } from '../src/github/registry.js';
+import type { Config } from '../src/config.js';
+import { PersonalAccessTokenCredential } from '../src/github/credentials.js';
+import { createRegistry, GitHubApiError, OrgRunnerRegistry, RepoRunnerRegistry } from '../src/github/registry.js';
 import { buildInventory } from '../src/reconcile.js';
 import type { Headroom, RunnerVmControl } from '../src/vm/ctl.js';
 
@@ -96,4 +98,98 @@ test('a rate-limited request is not blamed on missing permissions', async (t) =>
       return true;
     });
   }
+});
+
+/** A stand-in GitHub on a loopback port that answers every endpoint the console uses and records each request. */
+async function recordingGitHub(t: TestContext) {
+  const requests: { call: string; authorization: string | undefined; userAgent: string | undefined }[] = [];
+  const server = createServer((req, res) => {
+    requests.push({ call: `${req.method} ${req.url}`, authorization: req.headers.authorization, userAgent: req.headers['user-agent'] });
+    const json = (status: number, body: unknown) => res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
+    if (req.method === 'DELETE') return res.writeHead(204).end();
+    if (req.method === 'POST') return json(201, { token: `token-for-${req.url?.split('/').at(-1)}`, expires_at: '2026-11-28T11:00:00Z' });
+    return json(200, {
+      total_count: 2,
+      runners: [
+        { id: 7, name: 'r7', os: 'Linux', status: 'online', labels: [{ name: 'self-hosted' }] },
+        { id: 8, name: 'r8', os: 'Linux', status: 'offline', busy: true, labels: [{ name: 'self-hosted' }, { name: 'gpu' }], runner_group_id: 3 },
+      ],
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests };
+}
+
+test('each call goes to the endpoint for the configured scope, with the current token', async (t) => {
+  const { base, requests } = await recordingGitHub(t);
+  // A rotated token takes effect on the next call.
+  let issued = 0;
+  const rotating = { getToken: async () => `ghp_token-${++issued}`, describe: () => 'classic personal access token' };
+  const configured = (scope: 'repo' | 'org') =>
+    createRegistry({ github: { scope, owner: 'example', repo: scope === 'repo' ? 'test' : undefined, apiBaseUrl: base, requestTimeoutMs: 2000 } } as Config, rotating);
+  for (const [scope, kind, prefix, url, description] of [
+    ['repo', RepoRunnerRegistry, '/repos/example/test', 'https://github.com/example/test', 'repository example/test'],
+    ['org', OrgRunnerRegistry, '/orgs/example', 'https://github.com/example', 'organization example'],
+  ] as const) {
+    requests.length = 0;
+    const registry = configured(scope);
+    assert.ok(registry instanceof kind, scope);
+    const runners = await registry.listRunners();
+    const registration = await registry.createRegistrationToken();
+    const removal = await registry.createRemoveToken();
+    await registry.deleteRunner(8);
+    assert.deepEqual(requests.map((r) => r.call), [
+      `GET ${prefix}/actions/runners?per_page=100`,
+      `POST ${prefix}/actions/runners/registration-token`,
+      `POST ${prefix}/actions/runners/remove-token`,
+      `DELETE ${prefix}/actions/runners/8`,
+    ], scope);
+    const first = issued - 3;
+    assert.deepEqual(requests.map((r) => r.authorization), [0, 1, 2, 3].map((i) => `token ghp_token-${first + i}`), scope);
+    assert.ok(requests.every((r) => r.userAgent?.startsWith('ci-runner-console')), scope);
+    assert.deepEqual(registration, { token: 'token-for-registration-token', expiresAt: '2026-11-28T11:00:00Z' });
+    assert.deepEqual(removal, { token: 'token-for-remove-token', expiresAt: '2026-11-28T11:00:00Z' });
+    assert.deepEqual(runners, [
+      { id: 7, name: 'r7', os: 'Linux', status: 'online', busy: false, labels: ['self-hosted'], runnerGroupId: undefined },
+      { id: 8, name: 'r8', os: 'Linux', status: 'offline', busy: true, labels: ['self-hosted', 'gpu'], runnerGroupId: 3 },
+    ]);
+    assert.equal(registry.registrationUrl(), url);
+    assert.equal(registry.describe(), description);
+  }
+});
+
+test('an invalid token and an invisible target are explained', async (t) => {
+  for (const [status, message, hint] of [
+    [401, 'Bad credentials', /token is invalid or has expired/],
+    [404, 'Not Found', /does not exist or the credential cannot see it/],
+  ] as const) {
+    const registry = await github(t, (_req, res) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ message }));
+    });
+    await assert.rejects(registry.listRunners(), (err) => {
+      assert.ok(err instanceof GitHubApiError);
+      assert.equal(err.status, status);
+      assert.match(err.message, new RegExp(`^Listing repository runners failed: ${message}`));
+      assert.match(err.hint ?? '', hint);
+      return true;
+    });
+  }
+});
+
+test('the GitHub credential is described by its kind, never by its value', () => {
+  for (const [token, kind] of [
+    ['github_pat_11AAAAAAA0secret', 'fine-grained personal access token'],
+    ['ghp_secret', 'classic personal access token'],
+    ['gho_secret', 'OAuth token'],
+    ['v1.secret', 'personal access token'],
+  ] as const) {
+    const credential = new PersonalAccessTokenCredential(token);
+    assert.equal(credential.describe(), kind);
+    assert.ok(!JSON.stringify(credential).includes('secret'), `${kind}: the token is not serialised`);
+  }
+  assert.throws(() => new PersonalAccessTokenCredential(''), /GitHub token is empty/);
 });
