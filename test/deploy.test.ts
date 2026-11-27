@@ -63,7 +63,7 @@ test('the deploy names a tool the host is missing', async (t) => {
  * is rewritten into `root`, and systemd, ownership changes, npm, curl and sleep are
  * stubs. `releases` are created first, the last of them as the current release.
  */
-async function deployOnce(t: TestContext, scenario: { releases: string[]; healthy: boolean; npmFails?: boolean }) {
+async function deployOnce(t: TestContext, scenario: { releases: string[]; healthy: boolean; npmFails?: boolean; umask?: string }) {
   const root = await mkdtemp(join(tmpdir(), 'deploy-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const [bin, nodeBin, app, stage] = ['bin', 'node-v22/bin', 'app', 'stage'].map((dir) => join(root, dir));
@@ -106,10 +106,12 @@ async function deployOnce(t: TestContext, scenario: { releases: string[]; health
   }
   const code = script.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
   assert.doesNotMatch(code, /\/(opt|etc|run|var)\//, 'no system path is left in the script under test');
-  const run = spawnSync(which('bash'), ['-c', script, 'deploy-remote', stage!, build], { encoding: 'utf8', env: { PATH: bin! } });
+  const umask = scenario.umask ? `umask ${scenario.umask}\n` : '';
+  const run = spawnSync(which('bash'), ['-c', umask + script, 'deploy-remote', stage!, build], { encoding: 'utf8', env: { PATH: bin! } });
   const { readdirSync, readlinkSync, existsSync } = await import('node:fs');
   return {
     run,
+    app: app!,
     releases: readdirSync(join(app!, 'releases')).sort(),
     current: existsSync(join(app!, 'current')) ? readlinkSync(join(app!, 'current')).split('/').at(-1) : null,
     build,
@@ -140,4 +142,20 @@ test('a successful deploy keeps the new release and the one it replaced', async 
   assert.equal(first.run.status, 0, first.run.stderr);
   assert.equal(first.releases.length, 1);
   assert.equal(first.current, first.releases[0]);
+});
+
+test('the service can read every file of a release whatever umask the deploy ran under', async (t) => {
+  const result = await deployOnce(t, { releases: [], healthy: true, umask: '077' });
+  assert.equal(result.run.status, 0, result.run.stderr);
+  const { readdirSync, lstatSync } = await import('node:fs');
+  const unreadable: string[] = [];
+  const walk = (path: string) => {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) return;
+    const needed = stat.isDirectory() ? 0o050 : 0o040;
+    if ((stat.mode & needed) !== needed || (stat.mode & 0o007) !== 0) unreadable.push(`${path} ${(stat.mode & 0o777).toString(8)}`);
+    if (stat.isDirectory()) for (const entry of readdirSync(path)) walk(join(path, entry));
+  };
+  walk(join(result.app, 'releases', result.releases[0]!));
+  assert.deepEqual(unreadable, []);
 });

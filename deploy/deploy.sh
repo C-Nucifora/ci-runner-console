@@ -60,8 +60,10 @@ released=false
 trap '[[ $released == true ]] || rm -rf -- "$release"' EXIT
 cp -r -- "$staged/dist" "$staged/web" "$staged/package.json" "$staged/package-lock.json" "$release/"
 (cd "$release" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
-chgrp ciconsole "$release"
-chmod 0750 "$release"
+# The service must read every file, whatever umask the build, the copy and npm ran
+# under. Root stays the owner, so the service cannot change its own code.
+chgrp -R ciconsole "$release"
+chmod -R g+rX,o-rwx "$release"
 
 previous=$(readlink "$app/current" || true)
 backup=$(mktemp -d "$app/.rollback.XXXXXXXX")
