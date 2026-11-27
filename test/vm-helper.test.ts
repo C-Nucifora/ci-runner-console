@@ -68,6 +68,7 @@ async function sandboxedHelper(t: TestContext) {
   }
   await writeFile(join(root, 'ci-runner-ctl'), script);
   return {
+    root,
     state: join(root, 'state'),
     run: (args: string[], input: string) =>
       spawnSync('bash', [join(root, 'ci-runner-ctl'), ...args], {
@@ -91,4 +92,25 @@ test('create explains a missing or malformed token instead of exiting silently',
     assert.equal(run.status, 1);
     assert.equal(existsSync(join(helperCopy.state, 'newone')), false, 'nothing is recorded for the runner');
   }
+});
+
+test('only runner directories count as instances, and every directory the helper created stays visible', async (t) => {
+  const helperCopy = await sandboxedHelper(t);
+  const runners = join(helperCopy.root, 'opt/runners');
+  // A create that failed before unpacking leaves a managed directory without config.sh.
+  await mkdir(join(runners, 'build-1'));
+  await mkdir(join(helperCopy.state, 'build-1'));
+  await writeFile(join(helperCopy.state, 'build-1', 'owner'), 'crcjob_0123456789abcdef0123\n');
+  // A runner set up by hand, and leftovers that are not runners at all.
+  await mkdir(join(runners, 'by-hand'));
+  await writeFile(join(runners, 'by-hand', 'config.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  await mkdir(join(runners, 'cache'));
+  await mkdir(join(helperCopy.root, 'opt/actions-runner'));
+
+  const headroom = helperCopy.run(['headroom'], '');
+  assert.equal(headroom.status, 0, headroom.stderr);
+  assert.equal(JSON.parse(headroom.stdout).instances, 2);
+  const list = helperCopy.run(['list'], '');
+  assert.equal(list.status, 0, list.stderr);
+  assert.deepEqual(JSON.parse(list.stdout).instances.map((i: { name: string }) => i.name), ['build-1', 'by-hand']);
 });

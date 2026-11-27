@@ -48,10 +48,13 @@ require_name() {
 # Echoes "dir<TAB>name<TAB>unit" for each runner instance present on this VM.
 # A directory counts as an instance if it has config.sh, whether or not it has
 # been registered — an unregistered directory is a real state worth surfacing.
+# A directory this helper created always counts, so a failed create stays
+# visible and removable.
 enumerate() {
   local d name unit
   for d in "$LEGACY_DIR" "$RUNNERS_DIR"/*; do
     [[ -d $d && ! -L $d ]] || continue
+    managed "$d" || [[ -x $d/config.sh ]] || continue
     name=${d##*/}
     valid_name "$name" || continue
     unit=$(unit_for "$d" || true)
