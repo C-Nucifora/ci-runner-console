@@ -57,9 +57,12 @@ async function checkGitHub({
 
     const rate = await octokit.request('GET /rate_limit');
     const core = rate.data.resources.core;
+    // Formatted here, so it must not depend on this server's time zone or locale.
+    const minutes = Math.max(0, Math.ceil((core.reset * 1000 - Date.now()) / 60_000));
+    const at = new Date(core.reset * 1000).toISOString().slice(11, 16);
     facts.push({
       label: 'API quota',
-      value: `${core.remaining} of ${core.limit} left, resets ${new Date(core.reset * 1000).toLocaleTimeString()}`,
+      value: `${core.remaining} of ${core.limit} left, resets in ${minutes} min (${at} UTC)`,
     });
 
     // Classic and OAuth tokens advertise their scopes in a response header.
