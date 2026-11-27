@@ -66,6 +66,12 @@ test('sign-in only ever returns to a path on the console origin', async (t) => {
     '%2F%2Fevil.example',
     '%2F%5Cevil.example',
     'https%3A%2F%2Fevil.example',
+    // Dot segments resolve away and can leave a path that starts with //.
+    '%2F.%2F%2Fevil.example',
+    '%2F..%2F%2Fevil.example',
+    '%2Fa%2F..%2F%2Fevil.example',
+    '%2F%252e%2F%2Fevil.example',
+    '%2F.%2F%5Cevil.example',
   ]) {
     const callback = await signIn(app, returnTo);
     assert.equal(callback.statusCode, 302, `callback for ${returnTo}`);

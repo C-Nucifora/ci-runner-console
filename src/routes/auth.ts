@@ -126,7 +126,10 @@ function sameOriginPath(value: unknown, publicBaseUrl: string): string {
   try {
     const base = new URL(publicBaseUrl);
     const url = new URL(value, base);
-    if (url.origin === base.origin) return `${url.pathname}${url.search}${url.hash}`;
+    const path = `${url.pathname}${url.search}${url.hash}`;
+    // Dot segments can leave a path that starts with `//` (`/.//evil.example`), which a
+    // browser reads as another host, so the path must resolve back to this same URL.
+    if (url.origin === base.origin && new URL(path, base).href === url.href) return path;
   } catch {
     /* not a URL at all */
   }
