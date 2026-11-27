@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { GitHubRunner, RunnerRegistry } from '../src/github/registry.js';
 import { buildInventory } from '../src/reconcile.js';
 import type { Headroom, LocalInstance, RunnerVmControl } from '../src/vm/ctl.js';
+import { VmError } from '../src/vm/ssh.js';
 
 const local: LocalInstance = {
   dir: '/opt/runners/example',
@@ -127,4 +128,116 @@ test('a legacy runner registered under another name is not called an orphan', as
   // An unmanaged directory that was never registered is still reported as such.
   const unregistered = await inventory([], headroom, { ...legacy, registered: false });
   assert.equal(unregistered.runners[0]?.state, 'unregistered');
+});
+
+/** The inventory for any number of instances and registrations; a side given as an Error fails. */
+function inventoryOf(opts: {
+  locals?: LocalInstance[] | Error;
+  remotes?: GitHubRunner[];
+  capacity?: Headroom | Error;
+  cap?: number;
+  protectedNames?: string[];
+}) {
+  const registry = {
+    listRunners: async () => opts.remotes ?? [],
+    describe: () => 'repository example/test',
+    registrationUrl: () => 'https://github.com/example/test',
+  };
+  const control = {
+    list: async () => {
+      if (opts.locals instanceof Error) throw opts.locals;
+      return opts.locals ?? [];
+    },
+    headroom: async () => {
+      if (opts.capacity instanceof Error) throw opts.capacity;
+      return opts.capacity ?? { ...headroom, cap: 5 };
+    },
+  };
+  return buildInventory(registry as RunnerRegistry, control as unknown as RunnerVmControl, {
+    cap: opts.cap ?? 5,
+    protectedNames: opts.protectedNames ?? [],
+  });
+}
+
+const none = { start: false, stop: false, restart: false, delete: false, logs: false };
+
+test('each way the VM and GitHub can disagree gets its own state, and only the actions that fit it', async () => {
+  for (const [what, instance, github, state, actions, detail] of [
+    ['running and connected', {}, {}, 'online', { start: false, stop: true, restart: true, delete: true, logs: true }, /waiting for work/],
+    ['running, GitHub sees it offline', {}, { status: 'offline' }, 'disconnected', { start: false, stop: true, restart: true, delete: true, logs: true }, /does not see it connected/],
+    ['stopped, GitHub not caught up', { active: 'inactive' }, {}, 'stopped', { start: true, stop: false, restart: true, delete: true, logs: true }, /has not registered the disconnect yet/],
+    ['stopped, GitHub agrees', { active: 'inactive' }, { status: 'offline' }, 'stopped', { start: true, stop: false, restart: true, delete: true, logs: true }, /GitHub shows it offline/],
+    ['no unit installed', { serviceInstalled: false, active: null }, {}, 'no-service', { start: false, stop: false, restart: false, delete: true, logs: false }, /no systemd service/],
+    ['no unit at all', { unit: null, serviceInstalled: false, active: null }, {}, 'no-service', { start: false, stop: false, restart: false, delete: true, logs: false }, /no systemd service/],
+    ['credentials gone from the VM', { registered: false }, {}, 'unregistered', { start: false, stop: true, restart: false, delete: true, logs: true }, /no longer has credentials/],
+    ['service failed', { active: 'failed' }, {}, 'failed', { start: true, stop: false, restart: true, delete: true, logs: true }, /failed/],
+  ] as const) {
+    const view = await inventoryOf({ locals: [{ ...local, ...instance }], remotes: [{ ...remote, ...github }] });
+    assert.equal(view.runners.length, 1, what);
+    assert.equal(view.runners[0]?.state, state, what);
+    assert.deepEqual(view.runners[0]?.actions, actions, what);
+    assert.match(view.runners[0]?.detail ?? '', detail, what);
+    assert.equal(view.runners[0]?.protectedRunner, false, what);
+  }
+
+  // A registration with nothing behind it on this VM is shown, but read-only.
+  const [orphan] = (await inventoryOf({ remotes: [{ ...remote, id: 50, name: 'elsewhere' }] })).runners;
+  assert.deepEqual({ state: orphan?.state, protectedRunner: orphan?.protectedRunner, actions: orphan?.actions }, { state: 'orphan-github', protectedRunner: true, actions: none });
+});
+
+test('runners that need attention come first, then the rest by name', async () => {
+  const view = await inventoryOf({
+    locals: [
+      { ...local, name: 'b-online', dir: '/opt/runners/b-online', registrationId: 1 },
+      { ...local, name: 'a-online', dir: '/opt/runners/a-online', registrationId: 2 },
+      { ...local, name: 'c-orphan', dir: '/opt/runners/c-orphan', registrationId: 3 },
+      { ...local, name: 'd-stopped', dir: '/opt/runners/d-stopped', registrationId: 4, active: 'inactive' },
+    ],
+    remotes: [
+      { ...remote, id: 1, name: 'b-online' }, { ...remote, id: 2, name: 'a-online' },
+      { ...remote, id: 4, name: 'd-stopped', status: 'offline' }, { ...remote, id: 50, name: 'z-elsewhere' },
+    ],
+  });
+  assert.deepEqual(view.runners.map((r) => `${r.name}:${r.state}`), [
+    'c-orphan:orphan-local', 'z-elsewhere:orphan-github', 'a-online:online', 'b-online:online', 'd-stopped:stopped',
+  ]);
+});
+
+test('a protected name makes its runner read-only whatever its case', async () => {
+  const view = await inventoryOf({ locals: [local], remotes: [remote], protectedNames: ['EXAMPLE'] });
+  assert.equal(view.runners[0]?.state, 'online');
+  assert.equal(view.runners[0]?.protectedRunner, true);
+  assert.deepEqual(view.runners[0]?.actions, none);
+});
+
+test('capacity counts every instance on the VM against the lower of the two caps', async () => {
+  const two = [local, { ...local, name: 'other', dir: '/opt/runners/other', registrationId: 11 }];
+  const remotes = [remote, { ...remote, id: 11, name: 'other' }];
+  const roomy = await inventoryOf({ locals: two, remotes, cap: 3, capacity: { ...headroom, cap: 5, instances: 2 } });
+  assert.deepEqual(roomy.cap, { limit: 3, used: 2, remaining: 1, canCreate: true, verified: true });
+  const full = await inventoryOf({ locals: two, remotes, cap: 3, capacity: { ...headroom, cap: 2, instances: 2 } });
+  assert.deepEqual(full.cap, { limit: 2, used: 2, remaining: 0, canCreate: false, verified: true });
+  assert.deepEqual(full.warnings, []);
+  assert.equal(full.target, 'repository example/test');
+  assert.equal(full.registrationUrl, 'https://github.com/example/test');
+});
+
+test('without the VM\'s headroom the runners are still shown, but nothing can be created', async () => {
+  const view = await inventoryOf({ locals: [local], remotes: [remote], cap: 3, capacity: new VmError('runner VM operation timed out') });
+  assert.equal(view.runners[0]?.state, 'online');
+  assert.equal(view.runners[0]?.actions.stop, true);
+  assert.deepEqual(view.cap, { limit: 3, used: 1, remaining: 2, canCreate: false, verified: false });
+  assert.deepEqual({ cap: view.headroom.cap, instances: view.headroom.instances, remaining: view.headroom.remaining }, { cap: 3, instances: 1, remaining: 2 });
+  assert.deepEqual(view.warnings, ['VM resource headroom is unavailable (runner VM operation timed out).']);
+});
+
+test('without the VM\'s list of instances no inventory is shown at all', async () => {
+  for (const failure of [new VmError('runner VM connection failed: connect ECONNREFUSED', 'ssh: details'), new Error('socket hang up')]) {
+    await assert.rejects(inventoryOf({ locals: failure, remotes: [remote] }), (err) => {
+      assert.ok(err instanceof VmError);
+      assert.equal(err.message, `Cannot reach the runner VM: ${failure.message}. Inventory would be misleading without it, so nothing is shown.`);
+      assert.equal(err.stderr, failure instanceof VmError ? 'ssh: details' : undefined);
+      return true;
+    });
+  }
 });
