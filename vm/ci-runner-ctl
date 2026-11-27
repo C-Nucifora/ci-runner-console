@@ -142,10 +142,12 @@ cmd_list() {
         substate=$(systemctl show -p SubState --value "$u" 2>/dev/null || true)
         since=$(systemctl show -p ActiveEnterTimestamp --value "$u" 2>/dev/null || true)
       fi
-      python3 - "$d" "$n" "$u" "$active" "$enabled" "$substate" "$since" "$STATE_DIR" <<'PY'
+      python3 - "$d" "$n" "$u" "$active" "$enabled" "$substate" "$since" "$STATE_DIR" \
+        "$RUNNERS_DIR" "$LEGACY_DIR" <<'PY'
 import json,sys,os
-d,n,u,active,enabled,substate,since,state = sys.argv[1:9]
-managed = d.startswith("/opt/runners/") and os.path.isfile(os.path.join(state,n,"owner"))
+d,n,u,active,enabled,substate,since,state,runners_dir,legacy_dir = sys.argv[1:11]
+# The same test as managed() in bash, on the directories the configuration chose.
+managed = d.startswith(runners_dir + "/") and os.path.isfile(os.path.join(state,n,"owner"))
 registration = os.path.join(state,n,"registration")
 registration_id = None
 if managed and os.path.isfile(registration):
@@ -164,7 +166,7 @@ print(json.dumps({
   "serviceInstalled": bool(u) and os.path.exists("/etc/systemd/system/"+u),
   "active": active or None, "enabled": enabled or None,
   "subState": substate or None, "activeSince": since or None,
-  "legacy": d == os.environ.get("LEGACY_DIR","/opt/actions-runner"),
+  "legacy": d == legacy_dir,
 }), end="")
 PY
     done < <(enumerate)

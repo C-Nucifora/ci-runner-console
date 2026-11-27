@@ -32,7 +32,7 @@ test('list reports an unreadable registration record as unknown instead of faili
 
   for (const [record, expected] of [['42\n', 42], ['', null], ['garbage', null]] as const) {
     await writeFile(join(state, 'x', 'registration'), record);
-    const run = python(snippet('cmd_list'), ['/opt/runners/x', 'x', '', '', '', '', '', state]);
+    const run = python(snippet('cmd_list'), ['/opt/runners/x', 'x', '', '', '', '', '', state, '/opt/runners', '/opt/actions-runner']);
     assert.equal(run.status, 0, `record ${JSON.stringify(record)}: ${run.stderr}`);
     const instance = JSON.parse(run.stdout) as { managed: boolean; registrationId: number | null };
     assert.equal(instance.managed, true);
@@ -113,4 +113,25 @@ test('only runner directories count as instances, and every directory the helper
   const list = helperCopy.run(['list'], '');
   assert.equal(list.status, 0, list.stderr);
   assert.deepEqual(JSON.parse(list.stdout).instances.map((i: { name: string }) => i.name), ['build-1', 'by-hand']);
+});
+
+test('list judges ownership and legacy status by the directories the helper is configured with', async (t) => {
+  // The sandbox moves RUNNERS_DIR and LEGACY_DIR, as /etc/ci-runner-ctl.conf may.
+  const helperCopy = await sandboxedHelper(t);
+  await mkdir(join(helperCopy.root, 'opt/runners/build-1'));
+  await mkdir(join(helperCopy.state, 'build-1'));
+  await writeFile(join(helperCopy.state, 'build-1', 'owner'), 'crcjob_0123456789abcdef0123\n');
+  await writeFile(join(helperCopy.state, 'build-1', 'registration'), '42\n');
+  await mkdir(join(helperCopy.root, 'opt/actions-runner'));
+  await writeFile(join(helperCopy.root, 'opt/actions-runner/config.sh'), '#!/bin/sh\n', { mode: 0o755 });
+
+  const list = helperCopy.run(['list'], '');
+  assert.equal(list.status, 0, list.stderr);
+  type Row = { name: string; managed: boolean; legacy: boolean; registrationId: number | null };
+  const rows = Object.fromEntries((JSON.parse(list.stdout).instances as Row[]).map((row) => [row.name, row]));
+  assert.deepEqual(
+    { managed: rows['build-1']?.managed, legacy: rows['build-1']?.legacy, registrationId: rows['build-1']?.registrationId },
+    { managed: true, legacy: false, registrationId: 42 },
+  );
+  assert.deepEqual({ managed: rows['actions-runner']?.managed, legacy: rows['actions-runner']?.legacy }, { managed: false, legacy: true });
 });
