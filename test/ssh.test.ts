@@ -110,3 +110,35 @@ test('a call given a longer allowance waits that long before timing out', async 
   const waited = Date.now() - started;
   assert.ok(waited >= 550 && waited < 2000, `timed out after ${waited} ms`);
 });
+
+test('only the pinned host key\'s type is negotiated', async (t) => {
+  const usable = await keyFile(t, privateKey());
+  let offered: unknown;
+  t.mock.method(Client.prototype, 'connect', (config: ConnectConfig) => {
+    offered = config.algorithms?.serverHostKey;
+    throw new Error('stopped before connecting');
+  });
+  for (const [pin, expected] of [
+    [hostKey, ['ssh-ed25519']],
+    [ssh2.utils.generateKeyPairSync('ecdsa', { bits: 256 }).public, ['ecdsa-sha2-nistp256']],
+    [ssh2.utils.generateKeyPairSync('ecdsa', { bits: 384 }).public, ['ecdsa-sha2-nistp384']],
+    [ssh2.utils.generateKeyPairSync('rsa', { bits: 2048 }).public, ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa']],
+  ] as const) {
+    offered = undefined;
+    const client = new RunnerVm({
+      host: 'vm.example', port: 22, user: 'crc-control', privateKeyPath: usable, hostKey: pin,
+      connectTimeoutMs: 1000, commandTimeoutMs: 1000,
+    });
+    await assert.rejects(client.run(['list']), VmError);
+    assert.deepEqual(offered, expected, pin.split(' ')[0]);
+  }
+  // ssh2 never offers DSA, so such a pin could never connect.
+  const dsa = Buffer.concat([Buffer.from([0, 0, 0, 7]), Buffer.from('ssh-dss'), Buffer.alloc(32, 1)]).toString('base64');
+  assert.throws(
+    () => new RunnerVm({
+      host: 'vm.example', port: 22, user: 'crc-control', privateKeyPath: usable, hostKey: `ssh-dss ${dsa}`,
+      connectTimeoutMs: 1000, commandTimeoutMs: 1000,
+    }),
+    /RUNNER_VM_HOST_KEY.*DSA/,
+  );
+});

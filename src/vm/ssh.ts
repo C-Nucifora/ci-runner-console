@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 // utils is not a named export Node can see in ssh2's CommonJS build.
-import ssh2, { Client, type ParsedKey } from 'ssh2';
+import ssh2, { Client, type ParsedKey, type ServerHostKeyAlgorithm } from 'ssh2';
 import type { Config } from '../config.js';
 import { parseHostKey } from './hostkey.js';
 
@@ -10,6 +10,19 @@ export interface CtlResult {
   stdout: string;
   stderr: string;
 }
+
+/**
+ * The host key algorithms for each pinnable key type. An OpenSSH server offers all
+ * the host keys it has, and ssh2 would pick ed25519 first, so a correct RSA or ECDSA
+ * pin would always fail. An RSA key can sign with any of its three algorithms.
+ */
+const HOST_KEY_ALGORITHMS: Record<string, ServerHostKeyAlgorithm[]> = {
+  'ssh-ed25519': ['ssh-ed25519'],
+  'ecdsa-sha2-nistp256': ['ecdsa-sha2-nistp256'],
+  'ecdsa-sha2-nistp384': ['ecdsa-sha2-nistp384'],
+  'ecdsa-sha2-nistp521': ['ecdsa-sha2-nistp521'],
+  'ssh-rsa': ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa'],
+};
 
 export class VmError extends Error {
   constructor(
@@ -32,6 +45,7 @@ export class VmError extends Error {
 export class RunnerVm {
   readonly #privateKey: Buffer;
   readonly #expectedHostKey: Buffer;
+  readonly #hostKeyAlgorithms: ServerHostKeyAlgorithm[];
 
   constructor(private readonly cfg: Config['vm']) {
     this.#privateKey = readFileSync(cfg.privateKeyPath);
@@ -45,7 +59,16 @@ export class RunnerVm {
           (key instanceof Error ? `: ${key.message}` : ''),
       );
     }
-    this.#expectedHostKey = parseHostKey(cfg.hostKey).blob;
+    const { type, blob } = parseHostKey(cfg.hostKey);
+    const algorithms = HOST_KEY_ALGORITHMS[type];
+    if (!algorithms) {
+      throw new Error(
+        `RUNNER_VM_HOST_KEY is a DSA key, which current SSH no longer offers, so it could never be ` +
+          `verified. Pin the VM's /etc/ssh/ssh_host_ed25519_key.pub instead.`,
+      );
+    }
+    this.#expectedHostKey = blob;
+    this.#hostKeyAlgorithms = algorithms;
   }
 
   /**
@@ -128,7 +151,8 @@ export class RunnerVm {
           readyTimeout: this.cfg.connectTimeoutMs,
           // The runner VM shares a flat LAN with everything else and the control plane
           // does not own that network, so the host key is pinned rather than trusted
-          // on first use.
+          // on first use, and only the pinned key's type is negotiated.
+          algorithms: { serverHostKey: this.#hostKeyAlgorithms },
           hostVerifier: (key: Buffer) =>
             key.length === this.#expectedHostKey.length &&
             timingSafeEqual(key, this.#expectedHostKey),
