@@ -46,10 +46,10 @@ test('list reports an unreadable registration record as unknown instead of faili
  * fixed paths point there, its root check is dropped, and every command that would
  * change the system is a stub that fails loudly. It can only exercise validation.
  */
-async function sandboxedHelper(t: TestContext, options: { accounts?: boolean } = {}) {
+async function sandboxedHelper(t: TestContext, options: { accounts?: boolean; systemctl?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'ci-runner-ctl-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const dir of ['opt/runners', 'opt/runner-dist', 'state', 'bin', 'users']) await mkdir(join(root, dir), { recursive: true });
+  for (const dir of ['opt/runners', 'opt/runner-dist', 'state', 'bin', 'users', 'systemd']) await mkdir(join(root, dir), { recursive: true });
   await writeFile(join(root, 'opt/runner-dist/actions-runner-linux-x64-2.336.0.tar.gz'), '');
   await writeFile(join(root, 'ci-runner-ctl.conf'), 'REGISTRATION_URL=https://github.com/o/r\n');
   for (const command of ['useradd', 'userdel', 'runuser', 'systemctl', 'chown', 'getent', 'journalctl', 'tar']) {
@@ -68,6 +68,9 @@ async function sandboxedHelper(t: TestContext, options: { accounts?: boolean } =
       await writeFile(join(root, 'bin', command), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     }
   }
+  if (options.systemctl) {
+    await writeFile(join(root, 'bin', 'systemctl'), `#!/bin/sh\necho "systemctl $*" >> "${join(root, 'systemctl.log')}"\n`, { mode: 0o755 });
+  }
   let script = helper;
   for (const [from, to] of [
     ['CONF=/etc/ci-runner-ctl.conf', `CONF='${root}/ci-runner-ctl.conf'`],
@@ -80,11 +83,14 @@ async function sandboxedHelper(t: TestContext, options: { accounts?: boolean } =
     assert.equal(script.split(from).length, 2, `helper contains ${from} once`);
     script = script.replace(from, to);
   }
+  assert.ok(script.includes('/etc/systemd/system/'), 'helper writes units under /etc/systemd/system');
+  script = script.replaceAll('/etc/systemd/system/', `${root}/systemd/`);
   await writeFile(join(root, 'ci-runner-ctl'), script);
   return {
     root,
     state: join(root, 'state'),
     accounts: () => (existsSync(join(root, 'accounts.log')) ? readFileSync(join(root, 'accounts.log'), 'utf8').trim().split('\n') : []),
+    systemctl: () => (existsSync(join(root, 'systemctl.log')) ? readFileSync(join(root, 'systemctl.log'), 'utf8').trim().split('\n') : []),
     run: (args: string[], input: string) =>
       spawnSync('bash', [join(root, 'ci-runner-ctl'), ...args], {
         input,
@@ -185,4 +191,22 @@ test('a record left without its runner directory no longer blocks the name', asy
     assert.match(run.stdout, /unpacking failed/, `account left: ${accountLeft}: ${run.stderr}`);
     assert.deepEqual(helperCopy.accounts(), accountLeft ? [`userdel ${account}`, `useradd ${account}`] : [`useradd ${account}`]);
   }
+});
+
+test('restarting a stopped runner also brings it back after a reboot', async (t) => {
+  const helperCopy = await sandboxedHelper(t, { systemctl: true });
+  await mkdir(join(helperCopy.root, 'opt/runners/build-1'));
+  await mkdir(join(helperCopy.state, 'build-1'));
+  await writeFile(join(helperCopy.state, 'build-1', 'owner'), 'crcjob_0123456789abcdef0123\n');
+  await writeFile(join(helperCopy.root, 'systemd', 'ci-runner-build-1.service'), '[Service]\n');
+  for (const action of ['stop', 'restart']) {
+    const run = helperCopy.run([action, 'build-1'], '');
+    assert.equal(run.status, 0, `${action}: ${run.stdout} ${run.stderr}`);
+  }
+  assert.deepEqual(helperCopy.systemctl().filter((call) => !call.startsWith('systemctl is-active')), [
+    'systemctl stop ci-runner-build-1.service',
+    'systemctl disable ci-runner-build-1.service',
+    'systemctl restart ci-runner-build-1.service',
+    'systemctl enable ci-runner-build-1.service',
+  ]);
 });

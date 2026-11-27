@@ -237,9 +237,10 @@ svc_action() {
   u=$(unit_for "$d")
   [[ -f /etc/systemd/system/$u ]] || die "runner $name has no installed service"
   systemctl "$action" "$u" >&2 || die "systemctl $action failed for $u"
-  # enable/disable alongside start/stop so the state survives a VM reboot.
+  # enable/disable alongside start/stop so the state survives a VM reboot. A restart
+  # can start a stopped runner too, so it enables it as start does.
   case $action in
-    start)   systemctl enable "$u" >&2 || die "service started but enabling it at boot failed" ;;
+    start|restart) systemctl enable "$u" >&2 || die "service started but enabling it at boot failed" ;;
     stop)    systemctl disable "$u" >&2 || die "service stopped but disabling it at boot failed" ;;
   esac
   printf '{"ok":true,"name":%s,"unit":%s,"action":%s,"active":%s}\n' \
