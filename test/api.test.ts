@@ -10,7 +10,7 @@ import { AuditLog } from '../src/audit.js';
 import { SessionStore } from '../src/auth/session.js';
 import type { Config } from '../src/config.js';
 import type { GitHubCredential } from '../src/github/credentials.js';
-import type { GitHubRunner, RunnerRegistry } from '../src/github/registry.js';
+import { GitHubApiError, type GitHubRunner, type RunnerRegistry } from '../src/github/registry.js';
 import { registerApiRoutes } from '../src/routes/api.js';
 import { RunnerVmControl, type Headroom, type LocalInstance } from '../src/vm/ctl.js';
 import { RunnerVm, VmError } from '../src/vm/ssh.js';
@@ -326,4 +326,23 @@ test('labels must start with a letter or digit, so none can pass as a config.sh 
     assert.equal(res.statusCode, 400, label);
     assert.match(res.json().error, /start with a letter or digit/, label);
   }
+});
+
+test('a delete GitHub would refuse fails before the runner is stopped', async (t) => {
+  const calls: string[] = [];
+  const refused = () => { throw new GitHubApiError('Creating a removal token failed: Resource not accessible by personal access token', 403); };
+  const { inject } = await apiApp(t, {
+    registry: {
+      listRunners: async () => [registration('r1')],
+      createRemoveToken: async () => { calls.push('github.removeToken'); return refused(); },
+      deleteRunner: async () => { calls.push('github.delete'); refused(); },
+    },
+    control: {
+      list: async () => [managed('r1')],
+      stop: async (name: string) => { calls.push('vm.stop'); return { name, unit: `ci-runner-${name}.service`, active: 'inactive' }; },
+    },
+  });
+  const res = await inject('DELETE', '/api/runners/r1');
+  assert.equal(res.statusCode, 403, res.body);
+  assert.deepEqual(calls, ['github.removeToken']);
 });

@@ -405,6 +405,9 @@ export function registerApiRoutes(
         }
         // Delete only the registration bound to this instance. Keep local recovery
         // information if the GitHub operation fails or cannot be confirmed.
+        // A removal token needs the same rights as the deletion, so asking for one first
+        // makes a missing permission or a GitHub outage fail before the runner is stopped.
+        if (view.github && id === view.github.id) await registry.createRemoveToken();
         if (view.local?.serviceInstalled && view.local.active === 'active') await control.stop(name);
         let deregistered = false;
         if (view.github && id === view.github.id) {
