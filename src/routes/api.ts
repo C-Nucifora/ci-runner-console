@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AuditLog, AuditUnavailableError, audited, recordRefusal, type AuditContext } from '../audit.js';
 import type { Identity, SessionStore } from '../auth/session.js';
-import type { Config } from '../config.js';
+import { LABEL, type Config } from '../config.js';
 import type { GitHubCredential } from '../github/credentials.js';
 import { GitHubApiError, type RunnerRegistry } from '../github/registry.js';
 import { hostKeyFingerprint, runHealthChecks } from '../health.js';
@@ -26,7 +26,6 @@ const ALLOWLIST = [
 
 /** Mirrors the validation the runner VM applies, so bad input fails here with a clear message. */
 const RUNNER_NAME = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
-const LABEL = /^[A-Za-z0-9._-]{1,39}$/;
 
 const createRunnerBody = z.object({
   name: z

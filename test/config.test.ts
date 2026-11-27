@@ -76,3 +76,11 @@ test('timer settings longer than Node can wait are refused at startup, naming th
     assert.doesNotThrow(() => load({ [name]: '2147483647' }), name);
   }
 });
+
+test('default runner labels that every create would reject are refused at startup', (t) => {
+  const load = configWith(t);
+  for (const value of ['gpu, big memory', 'gpu,lin/ux', `gpu,${'x'.repeat(40)}`, Array.from({ length: 30 }, (_, i) => `label-${i}`).join(',')]) {
+    assert.throws(() => load({ RUNNER_DEFAULT_LABELS: value }), /RUNNER_DEFAULT_LABELS/, value);
+  }
+  assert.deepEqual(load({ RUNNER_DEFAULT_LABELS: ' gpu, linux.x64 ,' }).runners.defaultLabels, ['gpu', 'linux.x64']);
+});
