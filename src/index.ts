@@ -11,6 +11,7 @@ import { loadConfig } from './config.js';
 import { PersonalAccessTokenCredential } from './github/credentials.js';
 import { createRegistry } from './github/registry.js';
 import { stripIdentityHeaders } from './identity-headers.js';
+import { stopGracefully } from './shutdown.js';
 import { registerApiRoutes } from './routes/api.js';
 import { registerAuthRoutes, SESSION_COOKIE } from './routes/auth.js';
 import { RunnerVmControl } from './vm/ctl.js';
@@ -50,6 +51,7 @@ async function main() {
   await app.register(cookie);
 
   stripIdentityHeaders(app);
+  stopGracefully(app);
 
   app.addHook('onSend', async (_req, reply, payload) => {
     reply.header('x-content-type-options', 'nosniff');
