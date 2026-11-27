@@ -10,18 +10,22 @@ import { registerAuthRoutes } from '../src/routes/auth.js';
 const publicBaseUrl = 'https://console.example';
 const secret = 'x'.repeat(40);
 
-async function authApp(configuredBaseUrl = publicBaseUrl) {
+async function authApp(
+  configuredBaseUrl = publicBaseUrl,
+  overrides: { sessions?: SessionStore; oidc?: Partial<Pick<OidcClient, 'beginLogin' | 'completeLogin' | 'endSessionUrl'>> } = {},
+) {
   const oidc = {
     beginLogin: async () => ({ url: 'https://idp.example/authorize', verifier: 'v', nonce: 'n', state: '__STATE__' }),
     completeLogin: async () => ({ sub: 'uid', username: 'operator', email: null, name: null, groups: [] }),
-    endSessionUrl: async () => null,
+    endSessionUrl: async (): Promise<string | null> => null,
+    ...overrides.oidc,
   };
   const app = Fastify();
   await app.register(cookie);
   registerAuthRoutes(app, {
     config: { publicBaseUrl: configuredBaseUrl, sessionTtlSeconds: 3600 } as Config,
     oidc: oidc as unknown as OidcClient,
-    sessions: new SessionStore(secret, 3600),
+    sessions: overrides.sessions ?? new SessionStore(secret, 3600),
     loginStates: new LoginStateStore(secret),
   });
   return app;
@@ -188,5 +192,85 @@ test('a differently spelled PUBLIC_BASE_URL keeps cookies Secure and sign-out wo
     assert.equal(callback.cookies.find((c) => c.name === 'crc_session')?.secure, true, `${configured}: session`);
     const logout = await app.inject({ method: 'POST', url: '/auth/logout', headers: { origin: publicBaseUrl } });
     assert.equal(logout.statusCode, 200, `${configured}: sign-out`);
+  }
+});
+
+test('signing out ends the session on the server, and only the console itself can sign you out', async (t) => {
+  for (const endSession of ['https://idp.example/end-session/?client_id=client', null, 'unreachable'] as const) {
+    const sessions = new SessionStore(secret, 3600);
+    const app = await authApp(publicBaseUrl, {
+      sessions,
+      oidc: { endSessionUrl: async () => { if (endSession === 'unreachable') throw new Error('fetch failed'); return endSession; } },
+    });
+    t.after(() => app.close());
+    const session = sessions.create({ sub: 'uid', username: 'operator', email: null, name: null, groups: [] });
+    const signOut = (origin: string) => app.inject({ method: 'POST', url: '/auth/logout', cookies: { crc_session: session }, headers: { origin } });
+
+    const crossSite = await signOut('https://evil.example');
+    assert.equal(crossSite.statusCode, 403);
+    assert.ok(sessions.get(session), 'a cross-origin sign-out leaves the session alone');
+    assert.ok(!crossSite.cookies.some((c) => c.name === 'crc_session'), 'and does not clear its cookie');
+
+    const res = await signOut(publicBaseUrl);
+    assert.equal(res.statusCode, 200, String(endSession));
+    // An identity provider that cannot be reached still lets the operator sign out here.
+    assert.deepEqual(res.json(), { ok: true, endSessionUrl: endSession === 'unreachable' ? null : endSession });
+    assert.equal(sessions.get(session), null, 'the session is gone on the server, not only from the browser');
+    const cleared = res.cookies.find((c) => c.name === 'crc_session');
+    assert.ok(cleared && cleared.value === '' && cleared.path === '/', 'the browser is told to drop the cookie');
+  }
+});
+
+test('a failed sign-in is explained on a page that shows the reason as text', async (t) => {
+  const markup = '<img src=x onerror=alert(1)>';
+  const escaped = '&lt;img src=x onerror=alert(1)&gt;';
+  const refused = await authApp(publicBaseUrl, { oidc: { completeLogin: async () => { throw new Error(`${markup} is not a member of any group permitted to use this console`); } } });
+  const unreachable = await authApp(publicBaseUrl, { oidc: { beginLogin: async () => { throw new Error(`OIDC discovery failed at ${markup}: HTTP 500`); } } });
+  t.after(() => Promise.all([refused.close(), unreachable.close()]));
+
+  const rejected = await refused.inject(callbackFor(await refused.inject({ method: 'GET', url: '/auth/login' })));
+  assert.equal(rejected.statusCode, 403);
+  assert.ok(!rejected.cookies.some((c) => c.name === 'crc_session'), 'no session is issued');
+
+  const start = await unreachable.inject({ method: 'GET', url: '/auth/login' });
+  assert.equal(start.statusCode, 502);
+
+  const request = callbackFor(await refused.inject({ method: 'GET', url: '/auth/login' }));
+  const providerError = await refused.inject({
+    ...request,
+    url: `${request.url.replace('code=c', 'error=access_denied')}&error_description=${encodeURIComponent(`${markup} & "quotes"`)}`,
+  });
+  assert.equal(providerError.statusCode, 400);
+
+  for (const [what, res] of [['a refused sign-in', rejected], ['an unreachable provider', start], ['a provider error', providerError]] as const) {
+    assert.match(String(res.headers['content-type']), /^text\/html/, what);
+    assert.ok(!res.body.includes(markup), `${what}: the reason is not markup`);
+    assert.ok(res.body.includes(escaped), `${what}: the reason is shown`);
+  }
+  assert.ok(providerError.body.includes('&amp; &quot;quotes&quot;'));
+
+  const noCode = callbackFor(await refused.inject({ method: 'GET', url: '/auth/login' }));
+  const missing = await refused.inject({ ...noCode, url: noCode.url.replace('code=c&', '') });
+  assert.equal(missing.statusCode, 400);
+  assert.match(missing.body, /No authorization code returned\./);
+});
+
+test('the session and sign-in cookies are HttpOnly, SameSite=Lax, scoped, and Secure on https', async (t) => {
+  for (const [configured, secure] of [['https://console.example', true], ['http://10.0.0.5:8080', false]] as const) {
+    const app = await authApp(configured);
+    t.after(() => app.close());
+    const login = await app.inject({ method: 'GET', url: '/auth/login' });
+    const binding = login.cookies.find((c) => c.name.startsWith('crc_login_'));
+    assert.deepEqual(
+      { httpOnly: binding?.httpOnly, sameSite: binding?.sameSite, path: binding?.path, maxAge: binding?.maxAge, secure: Boolean(binding?.secure) },
+      { httpOnly: true, sameSite: 'Lax', path: '/auth/callback', maxAge: 600, secure },
+      configured,
+    );
+    const session = (await app.inject(callbackFor(login))).cookies.find((c) => c.name === 'crc_session');
+    assert.deepEqual(
+      { httpOnly: session?.httpOnly, sameSite: session?.sameSite, path: session?.path, maxAge: session?.maxAge, secure: Boolean(session?.secure) },
+      { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: 3600, secure },
+      configured,
+    );
   }
 });
