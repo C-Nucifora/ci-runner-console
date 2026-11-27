@@ -101,9 +101,15 @@ if signing_key is None:
 
 scopes = call("GET", "/propertymappings/provider/scope/?page_size=100")["results"]
 wanted = {"openid", "email", "profile"}
-mappings = [m["pk"] for m in scopes if m["scope_name"] in wanted]
-if len(mappings) != len(wanted):
-    raise SystemExit(f"expected scope mappings {wanted}, found {len(mappings)}")
+# Authentik allows several mappings for one scope; take one each, preferring its own.
+chosen = {}
+for m in scopes:
+    scope = m["scope_name"]
+    if scope in wanted and (scope not in chosen or str(m.get("managed") or "").startswith("goauthentik.io/providers/oauth2/scope-")):
+        chosen[scope] = m["pk"]
+if set(chosen) != wanted:
+    raise SystemExit(f"missing scope mappings: {', '.join(sorted(wanted - set(chosen)))}")
+mappings = [chosen[scope] for scope in sorted(wanted)]
 
 provider_name = f"Provider for {APP_NAME}"
 provider = first(call("GET", f"/providers/oauth2/?name={provider_name.replace(' ', '%20')}")["results"])
