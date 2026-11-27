@@ -59,10 +59,13 @@ test('a same-name replacement and an external registration are read-only', async
 });
 
 test('outage leaves an active runner unverified and blocks create', async () => {
-  const view = await inventory(new Error('unavailable'));
+  // The VM has room, so only the outage can be what blocks create.
+  const view = await inventory(new Error('unavailable'), { ...headroom, cap: 3, remaining: 2 });
+  assert.ok(view.cap.used < view.cap.limit, 'the VM has spare capacity');
   assert.equal(view.runners[0]?.state, 'unknown');
   assert.equal(view.runners[0]?.local?.active, 'active');
   assert.equal(view.runners[0]?.actions.stop, false);
+  assert.equal(view.cap.verified, false);
   assert.equal(view.cap.canCreate, false);
 });
 
