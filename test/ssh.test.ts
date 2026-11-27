@@ -7,6 +7,7 @@ import { Duplex } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import ssh2, { Client, type ConnectConfig } from 'ssh2';
 import { RunnerVm, VmError } from '../src/vm/ssh.js';
+import { inMemorySshd, type Exec } from './in-memory-sshd.js';
 
 const hostKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDQEqrVSvETxmhUwPEVYi2aCfP/S0kAU2zvksU79sSSK test-vm';
 
@@ -181,4 +182,34 @@ test('a reply the console cannot use is reported with what the VM said, and a to
     assert.deepEqual({ message: err.message, stderr: err.stderr }, { message: 'config.sh rejected [redacted]', stderr: 'Http response code: Unauthorized for [redacted]\n' });
     return true;
   });
+});
+
+test('a connection that ends mid-operation fails the call at once, not at the command timeout', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'console-ssh-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let drop: (exec: Exec) => void = () => undefined;
+  const sshd = await inMemorySshd(t, dir, (exec) => {
+    // The helper has begun its answer when the connection goes.
+    exec.channel.write('{"ok":true,"instances":[');
+    setTimeout(() => drop(exec), 20);
+  });
+  // Without a prompt settlement, each call would hold the mutation lock until this timeout.
+  const client = sshd.vm({ connectTimeoutMs: 2000, commandTimeoutMs: 3000 });
+  for (const [how, end, message] of [
+    ['the VM closes the connection', ({ vmSide }: Exec) => vmSide.end(), 'unexpected reply from runner VM (exit 255)'],
+    ['the VM ends the SSH session', ({ connection }: Exec) => connection.end(), 'unexpected reply from runner VM (exit 255)'],
+    ['the helper is killed', ({ channel }: Exec) => { channel.exit('KILL'); channel.end(); }, 'unexpected reply from runner VM (exit 255)'],
+    ['the connection is reset', ({ consoleSide }: Exec) => consoleSide.destroy(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })),
+      'runner VM connection failed: read ECONNRESET'],
+  ] as const) {
+    drop = end;
+    const started = Date.now();
+    await assert.rejects(client.json(['list']), (err) => {
+      assert.ok(err instanceof VmError, how);
+      assert.equal(err.message, message, how);
+      if (message.startsWith('unexpected')) assert.equal(err.stderr, '{"ok":true,"instances":[', `${how}: the partial answer is kept`);
+      return true;
+    });
+    assert.ok(Date.now() - started < 1500, `${how}: settled after ${Date.now() - started} ms`);
+  }
 });

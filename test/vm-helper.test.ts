@@ -3,14 +3,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duplex } from 'node:stream';
 import { test, type TestContext } from 'node:test';
-import ssh2, { Client, type ConnectConfig, type ParsedKey } from 'ssh2';
 import { RunnerVmControl } from '../src/vm/ctl.js';
-import { RunnerVm, VmError } from '../src/vm/ssh.js';
+import { VmError } from '../src/vm/ssh.js';
+import { inMemorySshd } from './in-memory-sshd.js';
 
 // vm/ci-runner-ctl runs as root on the runner VM, so it is never executed here.
 // Its embedded Python snippets are pure functions of their arguments and the state
@@ -466,46 +464,9 @@ test('only one change runs on the VM at a time, while reads carry on', async (t)
 });
 
 /**
- * Two connected in-memory streams. Each chunk arrives on a later turn of the event
- * loop, as from a socket; ssh2's key exchange fails if it arrives within the write.
- */
-function streamPair(): [Duplex, Duplex] {
-  const sides: Duplex[] = [];
-  const side = (other: () => Duplex) => new Duplex({
-    read() {},
-    write(chunk, _encoding, done) {
-      setImmediate(() => {
-        other().push(chunk);
-        done();
-      });
-    },
-    final(done) {
-      setImmediate(() => {
-        other().push(null);
-        done();
-      });
-    },
-  });
-  sides.push(side(() => sides[1]!), side(() => sides[0]!));
-  return [sides[0]!, sides[1]!];
-}
-
-/**
- * An ed25519 key pair. ssh2's generator drops a leading zero byte from about one key
- * in 150, and neither ssh2 nor ssh-keygen can read such a key, so one is made again.
- */
-function ed25519Pair() {
-  for (;;) {
-    const pair = ssh2.utils.generateKeyPairSync('ed25519');
-    if (!(ssh2.utils.parseKey(pair.private) instanceof Error)) return pair;
-  }
-}
-
-/**
  * The console's own SSH client against the runner VM's entry point, in memory: an
  * ssh2 server that, like sshd for the console's key, runs the forced command for each
- * exec request, here with its sudo hand-off pointed at the sandboxed helper. The
- * client reaches it over an in-memory stream pair, so no socket is ever opened.
+ * exec request, here with its sudo hand-off pointed at the sandboxed helper.
  */
 async function vmOverSsh(t: TestContext, helperCopy: Awaited<ReturnType<typeof sandboxedHelper>>) {
   const handOff = 'exec sudo -n /usr/local/sbin/ci-runner-ctl "${ARGS[@]}"';
@@ -514,44 +475,21 @@ async function vmOverSsh(t: TestContext, helperCopy: Awaited<ReturnType<typeof s
   const forcedCommand = join(helperCopy.root, 'ci-runner-ctl-ssh');
   await writeFile(forcedCommand, wrapper.replace(handOff, `exec bash '${join(helperCopy.root, 'ci-runner-ctl')}' "\${ARGS[@]}"`));
 
-  const hostKey = ed25519Pair();
-  const consoleKey = ed25519Pair();
-  const authorized = (ssh2.utils.parseKey(consoleKey.public) as ParsedKey).getPublicSSH();
-  await writeFile(join(helperCopy.root, 'console-key'), consoleKey.private, { mode: 0o600 });
   const commands: string[] = [];
-
-  const sshd = new ssh2.Server({ hostKeys: [hostKey.private] }, (client) => {
-    client.on('authentication', (ctx) => {
-      if (ctx.method === 'publickey' && ctx.key.data.equals(authorized)) ctx.accept();
-      else ctx.reject(['publickey']);
+  const sshd = await inMemorySshd(t, helperCopy.root, ({ command, channel }) => {
+    commands.push(command);
+    const child = spawn('bash', [forcedCommand], {
+      env: { PATH: `${join(helperCopy.root, 'bin')}:${process.env.PATH}`, SSH_ORIGINAL_COMMAND: command },
     });
-    client.on('session', (acceptSession) => {
-      acceptSession().on('exec', (acceptExec, _reject, info) => {
-        commands.push(info.command);
-        const channel = acceptExec();
-        const child = spawn('bash', [forcedCommand], {
-          env: { PATH: `${join(helperCopy.root, 'bin')}:${process.env.PATH}`, SSH_ORIGINAL_COMMAND: info.command },
-        });
-        channel.pipe(child.stdin);
-        child.stdout.pipe(channel, { end: false });
-        child.stderr.pipe(channel.stderr, { end: false });
-        child.on('close', (code) => {
-          channel.exit(code ?? 255);
-          channel.end();
-        });
-      });
+    channel.pipe(child.stdin);
+    child.stdout.pipe(channel, { end: false });
+    child.stderr.pipe(channel.stderr, { end: false });
+    child.on('close', (code) => {
+      channel.exit(code ?? 255);
+      channel.end();
     });
   });
-  const connect = Client.prototype.connect;
-  t.mock.method(Client.prototype, 'connect', function (this: Client, config: ConnectConfig) {
-    const [consoleSide, vmSide] = streamPair();
-    sshd.injectSocket(vmSide as unknown as Socket);
-    return connect.call(this, { ...config, sock: consoleSide });
-  });
-  const vm = new RunnerVm({
-    host: 'vm.invalid', port: 22, user: 'crc-control', privateKeyPath: join(helperCopy.root, 'console-key'),
-    hostKey: hostKey.public, connectTimeoutMs: 5000, commandTimeoutMs: 20_000,
-  });
+  const vm = sshd.vm();
   return { vm, control: new RunnerVmControl(vm), commands };
 }
 
