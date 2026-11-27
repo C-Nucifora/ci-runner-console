@@ -265,7 +265,7 @@ export function registerApiRoutes(
               value: config.oidc.allowedGroups.join(', ') || 'any authenticated user',
               env: 'OIDC_ALLOWED_GROUPS',
             },
-            { label: 'Session lifetime', value: `${Math.round(config.sessionTtlSeconds / 3600)} hours`, env: 'SESSION_TTL_SECONDS' },
+            { label: 'Session lifetime', value: duration(config.sessionTtlSeconds), env: 'SESSION_TTL_SECONDS' },
             { label: 'Public base URL', value: config.publicBaseUrl, env: 'PUBLIC_BASE_URL' },
           ],
         },
@@ -446,6 +446,16 @@ export function registerApiRoutes(
     req.log.error({ err }, 'unhandled error');
     return reply.code(500).send({ error: 'Internal error' });
   });
+}
+
+/** A positive whole number of seconds, e.g. "15 minutes", "1 hour", "1 hour 30 minutes". */
+function duration(seconds: number): string {
+  const amount = (n: number, unit: string) => (n ? [`${n} ${unit}${n === 1 ? '' : 's'}`] : []);
+  return [
+    ...amount(Math.floor(seconds / 3600), 'hour'),
+    ...amount(Math.floor((seconds % 3600) / 60), 'minute'),
+    ...amount(seconds % 60, 'second'),
+  ].join(' ');
 }
 
 function dedupe(values: string[]): string[] {

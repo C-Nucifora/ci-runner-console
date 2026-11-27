@@ -49,6 +49,7 @@ async function apiApp(
     publicBaseUrl?: string;
     /** RUNNER_CAP. */
     cap?: number;
+    sessionTtlSeconds?: number;
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'console-api-test-'));
@@ -75,7 +76,7 @@ async function apiApp(
   } as unknown as RunnerVmControl;
   const config = {
     publicBaseUrl: deps.publicBaseUrl ?? publicBaseUrl,
-    sessionTtlSeconds: 3600,
+    sessionTtlSeconds: deps.sessionTtlSeconds ?? 3600,
     oidc: { issuer: 'https://idp.example/application/o/ci/', clientId: 'client', clientSecret: 'secret', allowedGroups: [] },
     github: { token: 'token', scope: 'repo', owner: 'example', repo: 'test', apiBaseUrl: 'https://api.github.com' },
     vm: {
@@ -277,5 +278,20 @@ test('a full VM names the limit that is actually binding', async (t) => {
     assert.equal(res.statusCode, 409, `console ${consoleCap}, VM ${vmCap}`);
     assert.match(res.json().hint, raise, `console ${consoleCap}, VM ${vmCap}`);
     if (full === 1) assert.match(res.json().error, /limit of 1 runner instance\./);
+  }
+});
+
+test('Settings shows the session lifetime as configured, however short', async (t) => {
+  for (const [seconds, shown] of [
+    [900, '15 minutes'],
+    [1799, '29 minutes 59 seconds'],
+    [3600, '1 hour'],
+    [5400, '1 hour 30 minutes'],
+    [28800, '8 hours'],
+  ] as const) {
+    const { inject } = await apiApp(t, { sessionTtlSeconds: seconds });
+    const { groups } = (await inject('GET', '/api/settings')).json() as { groups: { rows: { label: string; value: string }[] }[] };
+    const row = groups.flatMap((group) => group.rows).find((r) => r.label === 'Session lifetime');
+    assert.equal(row?.value, shown, `${seconds} s`);
   }
 });
