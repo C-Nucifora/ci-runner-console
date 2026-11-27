@@ -147,3 +147,38 @@ test('only the pinned host key\'s type is negotiated', async (t) => {
     /RUNNER_VM_HOST_KEY.*DSA/,
   );
 });
+
+test('a reply the console cannot use is reported with what the VM said, and a token it echoes is hidden', async (t) => {
+  const client = vm(await keyFile(t, privateKey()));
+  let reply = { code: 0, stdout: '', stderr: '' };
+  t.mock.method(client, 'run', async () => reply);
+  for (const [given, message, stderr] of [
+    [{ code: 0, stdout: '', stderr: '' }, 'unexpected reply from runner VM (exit 0)', ''],
+    [{ code: 255, stdout: '', stderr: 'Connection to vm closed.\n' }, 'unexpected reply from runner VM (exit 255)', 'Connection to vm closed.\n'],
+    [{ code: 1, stdout: 'Traceback (most recent call last):\n', stderr: '' }, 'unexpected reply from runner VM (exit 1)', 'Traceback (most recent call last):'],
+    [{ code: 0, stdout: '{"instances": []}', stderr: '' }, 'unexpected reply from runner VM (exit 0)', '{"instances": []}'],
+    [{ code: 0, stdout: '{"ok":true,"instances":[', stderr: 'BrokenPipeError\n' }, 'unexpected reply from runner VM (exit 0)', 'BrokenPipeError\n'],
+    [{ code: 1, stdout: '{"ok":false}\n', stderr: '' }, 'runner VM rejected the operation', ''],
+    [{ code: 1, stdout: '{"ok":false,"error":"runner cap reached (3/3)"}\n', stderr: 'detail\n' }, 'runner cap reached (3/3)', 'detail\n'],
+    // The forced command refuses with exit 42 and its reason as JSON on stderr.
+    [{ code: 42, stdout: '', stderr: '{"ok":false,"error":"operation not permitted"}\n' }, 'operation not permitted', '{"ok":false,"error":"operation not permitted"}\n'],
+    [{ code: 42, stdout: '', stderr: 'sudo: a password is required\n' }, 'the runner VM refused this operation', 'sudo: a password is required\n'],
+  ] as const) {
+    reply = { ...given };
+    await assert.rejects(client.json(['list']), (err) => {
+      assert.ok(err instanceof VmError, JSON.stringify(given));
+      assert.deepEqual({ message: err.message, stderr: err.stderr }, { message, stderr }, JSON.stringify(given));
+      return true;
+    });
+  }
+  reply = { code: 0, stdout: '\n{"ok":true,"instances":[]}\n', stderr: '' };
+  assert.deepEqual(await client.json(['list']), { ok: true, instances: [] });
+
+  const token = 'AABBCCDDEEFFGGHHIIJJKKLLMMNNO';
+  reply = { code: 1, stdout: `{"ok":false,"error":"config.sh rejected ${token}"}`, stderr: `Http response code: Unauthorized for ${token}\n` };
+  await assert.rejects(client.json(['create', 'r1', '', 'https://github.com/o/r'], token), (err) => {
+    assert.ok(err instanceof VmError);
+    assert.deepEqual({ message: err.message, stderr: err.stderr }, { message: 'config.sh rejected [redacted]', stderr: 'Http response code: Unauthorized for [redacted]\n' });
+    return true;
+  });
+});
