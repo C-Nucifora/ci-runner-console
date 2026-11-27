@@ -42,7 +42,7 @@ export interface RunnerView {
   github: GitHubRunner | null;
   local: LocalInstance | null;
   protectedRunner: boolean;
-  actions: { start: boolean; stop: boolean; restart: boolean; delete: boolean };
+  actions: { start: boolean; stop: boolean; restart: boolean; delete: boolean; logs: boolean };
 }
 
 export interface Headroom {

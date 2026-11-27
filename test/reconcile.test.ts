@@ -48,7 +48,7 @@ function inventory(
 test('busy jobs block lifecycle actions, including deletion', async () => {
   const view = await inventory([{ ...remote, busy: true }]);
   assert.equal(view.runners[0]?.state, 'busy');
-  assert.deepEqual(view.runners[0]?.actions, { start: false, stop: false, restart: false, delete: false });
+  assert.deepEqual(view.runners[0]?.actions, { start: false, stop: false, restart: false, delete: false, logs: true });
 });
 
 test('a same-name replacement and an external registration are read-only', async () => {
@@ -98,4 +98,15 @@ test('a registration whose id was never recorded is not offered for deletion', a
 test('failed services have a distinct state', async () => {
   const view = await inventory([remote], headroom, { ...local, active: 'failed' });
   assert.equal(view.runners[0]?.state, 'failed');
+});
+
+test('logs are offered only where the runner\'s service is installed', async () => {
+  assert.equal((await inventory([remote])).runners[0]?.actions.logs, true);
+  // Reading logs is not a change, so a busy runner's logs stay available.
+  assert.equal((await inventory([{ ...remote, busy: true }])).runners[0]?.actions.logs, true);
+  // A create that failed before installing the unit leaves no journal to read.
+  const failedCreate = { ...local, registered: false, registrationId: null, serviceInstalled: false, active: 'inactive', enabled: null };
+  assert.equal((await inventory([], headroom, failedCreate)).runners[0]?.actions.logs, false);
+  // The helper refuses logs for runners it does not manage.
+  assert.equal((await inventory([remote], headroom, { ...local, managed: false, legacy: true })).runners[0]?.actions.logs, false);
 });

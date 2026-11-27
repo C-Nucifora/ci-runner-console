@@ -258,7 +258,7 @@ function RunnerCard({
               {l}
             </span>
           ))}
-          {r.local?.unit ? (
+          {r.local?.unit && r.local.serviceInstalled ? (
             <span className="unit">
               {r.local.unit} · {r.local.active ?? 'unknown'} ·{' '}
               {r.local.enabled === 'enabled' ? 'starts on boot' : 'not enabled'}
@@ -274,7 +274,7 @@ function RunnerCard({
           <span className="unit">not managed here</span>
         ) : (
           <>
-            {r.local?.unit ? (
+            {r.actions.logs ? (
               <button className="btn" onClick={() => onLogs(r.name)} disabled={anyBusy}>
                 Logs
               </button>

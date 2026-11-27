@@ -41,6 +41,8 @@ export interface RunnerView {
     stop: boolean;
     restart: boolean;
     delete: boolean;
+    /** The VM helper reads the journal only for a managed runner with an installed unit. */
+    logs: boolean;
   };
 }
 
@@ -277,6 +279,7 @@ function makeView(
       // Unmanaged and ambiguous GitHub registrations stay read-only, and so does a
       // registered instance whose registration ID was never recorded.
       delete: canChange && !!local && (local.registrationId != null || !local.registered),
+      logs: !isProtected && hasUnit,
     },
   };
 }
