@@ -62,7 +62,7 @@ async function sandboxedHelper(t: TestContext) {
     ['DIST_DIR=/opt/runner-dist', `DIST_DIR='${root}/opt/runner-dist'`],
     ['STATE_DIR=/var/lib/ci-runner-ctl', `STATE_DIR='${root}/state'`],
     ['[[ $EUID -eq 0 ]] || die "ci-runner-ctl must run as root"', ''],
-  ]) {
+  ] as const) {
     assert.equal(script.split(from).length, 2, `helper contains ${from} once`);
     script = script.replace(from, to);
   }
