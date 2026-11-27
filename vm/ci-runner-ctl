@@ -278,14 +278,25 @@ cmd_create() {
   [[ $token =~ ^[A-Za-z0-9._-]{10,255}$ ]] || die "malformed token"
   account=$(job_user "$name")
   unit=ci-runner-$name.service
+  # A record without its runner directory is what an interrupted create or remove
+  # leaves, and nothing else can be running while the mutation lock is held, so it
+  # and its job account are cleared rather than blocking the name for good.
+  if [[ -d $record && ! -e $d && ! -L $d ]]; then
+    if getent passwd "$account" >/dev/null; then userdel "$account" >&2 || true; fi
+    rm -rf -- "$record"
+  fi
   mkdir -m 0700 "$record" || die "an incomplete operation already exists for $name"
   if getent passwd "$account" >/dev/null || ! useradd --system --user-group --no-create-home \
       --home-dir "$d" --shell /usr/sbin/nologin "$account"; then
     rmdir "$record"
     die "dedicated job account is unavailable"
   fi
-  printf '%s\n' "$account" > "$record/owner"
-  mkdir -m 0700 "$d" || die "creating the runner directory failed"
+  if ! { printf '%s\n' "$account" > "$record/owner" && mkdir -m 0700 "$d"; }; then
+    # Nothing has run under the new account yet, so it goes again with the record.
+    userdel "$account" >&2 || true
+    rm -rf -- "$record"
+    die "creating the runner directory failed"
+  fi
   tar xzf "$dist" -C "$d" || die "unpacking failed; the runner directory is available for cleanup"
   install -m 0755 "$d/bin/runsvc.sh" "$d/runsvc.sh" || die "runner service launcher is unavailable; runner retained"
   chown -R "$account:$account" "$d"

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -45,14 +46,27 @@ test('list reports an unreadable registration record as unknown instead of faili
  * fixed paths point there, its root check is dropped, and every command that would
  * change the system is a stub that fails loudly. It can only exercise validation.
  */
-async function sandboxedHelper(t: TestContext) {
+async function sandboxedHelper(t: TestContext, options: { accounts?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'ci-runner-ctl-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const dir of ['opt/runners', 'opt/runner-dist', 'state', 'bin']) await mkdir(join(root, dir), { recursive: true });
+  for (const dir of ['opt/runners', 'opt/runner-dist', 'state', 'bin', 'users']) await mkdir(join(root, dir), { recursive: true });
   await writeFile(join(root, 'opt/runner-dist/actions-runner-linux-x64-2.336.0.tar.gz'), '');
   await writeFile(join(root, 'ci-runner-ctl.conf'), 'REGISTRATION_URL=https://github.com/o/r\n');
   for (const command of ['useradd', 'userdel', 'runuser', 'systemctl', 'chown', 'getent', 'journalctl', 'tar']) {
     await writeFile(join(root, 'bin', command), `#!/bin/sh\necho "stub ${command} must not run" >&2\nexit 99\n`, { mode: 0o755 });
+  }
+  if (options.accounts) {
+    // Job accounts as files under users/, with every account change logged.
+    const users = join(root, 'users');
+    const log = join(root, 'accounts.log');
+    const stubs = {
+      getent: `[ "$1" = passwd ] && [ -e "${users}/$2" ] && { echo "$2:x:999:999::/:/usr/sbin/nologin"; exit 0; }; exit 2`,
+      useradd: `for account; do :; done; touch "${users}/$account"; echo "useradd $account" >> "${log}"`,
+      userdel: `rm -f "${users}/$1"; echo "userdel $1" >> "${log}"`,
+    };
+    for (const [command, body] of Object.entries(stubs)) {
+      await writeFile(join(root, 'bin', command), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    }
   }
   let script = helper;
   for (const [from, to] of [
@@ -70,6 +84,7 @@ async function sandboxedHelper(t: TestContext) {
   return {
     root,
     state: join(root, 'state'),
+    accounts: () => (existsSync(join(root, 'accounts.log')) ? readFileSync(join(root, 'accounts.log'), 'utf8').trim().split('\n') : []),
     run: (args: string[], input: string) =>
       spawnSync('bash', [join(root, 'ci-runner-ctl'), ...args], {
         input,
@@ -142,5 +157,32 @@ test('create refuses a label that config.sh would read as an option', async (t) 
     const run = helperCopy.run(['create', 'newone', labels, 'https://github.com/o/r'], 'AABBCCDDEEFFGGHHIIJJKKLLMMNNO\n');
     assert.equal(run.stdout.trim(), JSON.stringify({ ok: false, error: 'invalid labels' }), `${labels}: ${run.stderr}`);
     assert.equal(existsSync(join(helperCopy.state, 'newone')), false);
+  }
+});
+
+const token = 'AABBCCDDEEFFGGHHIIJJKKLLMMNNO\n';
+
+test('a create that cannot make the runner directory takes back its record and account', async (t) => {
+  const helperCopy = await sandboxedHelper(t, { accounts: true });
+  await writeFile(join(helperCopy.root, 'opt/runners/build-4'), 'not a directory');
+  const run = helperCopy.run(['create', 'build-4', '', 'https://github.com/o/r'], token);
+  assert.equal(run.stdout.trim(), JSON.stringify({ ok: false, error: 'creating the runner directory failed' }), run.stderr);
+  assert.equal(existsSync(join(helperCopy.state, 'build-4')), false, 'no record is left to block the name');
+  assert.deepEqual(helperCopy.accounts().map((line) => line.split(' ')[0]), ['useradd', 'userdel']);
+});
+
+test('a record left without its runner directory no longer blocks the name', async (t) => {
+  const account = `crcjob_${createHash('sha256').update('build-5').digest('hex').slice(0, 20)}`;
+  for (const accountLeft of [true, false]) {
+    // What an interrupted create (account made) or remove (account gone) leaves behind.
+    const helperCopy = await sandboxedHelper(t, { accounts: true });
+    await mkdir(join(helperCopy.state, 'build-5'));
+    await writeFile(join(helperCopy.state, 'build-5', 'owner'), `${account}\n`);
+    if (accountLeft) await writeFile(join(helperCopy.root, 'users', account), '');
+    const run = helperCopy.run(['create', 'build-5', '', 'https://github.com/o/r'], token);
+    assert.doesNotMatch(run.stdout, /incomplete operation/, `account left: ${accountLeft}`);
+    // It went on to provision the runner, here stopped by the unpacking stub.
+    assert.match(run.stdout, /unpacking failed/, `account left: ${accountLeft}: ${run.stderr}`);
+    assert.deepEqual(helperCopy.accounts(), accountLeft ? [`userdel ${account}`, `useradd ${account}`] : [`useradd ${account}`]);
   }
 });
