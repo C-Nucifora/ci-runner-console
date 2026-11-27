@@ -138,7 +138,7 @@ function loginErrorPage(err: unknown): string {
   const escaped = message.replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
   );
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Sign-in failed</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Sign-in failed</title><link rel="icon" href="data:,">
 <style>body{font:16px/1.6 system-ui,sans-serif;max-width:34rem;margin:12vh auto;padding:0 1.5rem;color:#1a1a1a}
 h1{font-size:1.4rem}code{background:#f4f4f5;padding:.15rem .4rem;border-radius:4px}
 a{color:#2563eb}</style></head><body>
