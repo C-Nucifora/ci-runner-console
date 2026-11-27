@@ -31,7 +31,9 @@ json_str() { python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1"; }
 # GitHub runner names: letters, digits, dot, dash, underscore. Must start
 # alphanumeric. Bounded length. This is also what makes $RUNNERS_DIR/$name safe.
 valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]]; }
-valid_labels() { [[ $1 =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]]; }
+# Each label starts alphanumeric: the list is config.sh's argument after --labels, so
+# a label such as --replace must never be able to stand there as an option.
+valid_labels() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(,[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]]; }
 valid_url() { [[ $1 =~ ^https://github\.com/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ ]]; }
 valid_group() { [[ $1 =~ ^[A-Za-z0-9._\ -]{1,64}$ ]]; }
 valid_lines() { [[ $1 =~ ^[0-9]{1,4}$ ]]; }

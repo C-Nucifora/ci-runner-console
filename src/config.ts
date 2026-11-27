@@ -16,8 +16,11 @@ function secret(name: string): string | undefined {
 
 const nonEmpty = z.string().trim().min(1);
 
-/** A runner label as the console and the runner VM accept it, in requests and in RUNNER_DEFAULT_LABELS. */
-export const LABEL = /^[A-Za-z0-9._-]{1,39}$/;
+/**
+ * A runner label as the console and the runner VM accept it, in requests and in
+ * RUNNER_DEFAULT_LABELS. It starts alphanumeric so it can never pass as a config.sh option.
+ */
+export const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}$/;
 
 /**
  * A duration for a timer. Node runs any timer longer than 2^31-1 ms (about 24.8
@@ -88,7 +91,7 @@ const schema = z.object({
     cap: z.coerce.number().int().positive().default(3),
     // Every create adds these, so one bad entry would otherwise fail every create.
     defaultLabels: z
-      .array(z.string().regex(LABEL, 'RUNNER_DEFAULT_LABELS entries must be 1-39 letters, digits, dots, dashes or underscores'))
+      .array(z.string().regex(LABEL, 'RUNNER_DEFAULT_LABELS entries must be 1-39 letters, digits, dots, dashes or underscores, starting with a letter or digit'))
       .refine((labels) => labels.join(',').length <= 256, 'RUNNER_DEFAULT_LABELS must use at most 256 characters in total')
       .default([]),
     /** Refuse to touch these names even if they appear in the inventory. */

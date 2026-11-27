@@ -318,3 +318,12 @@ test('a delete reports whether it deregistered the runner from GitHub', async (t
     assert.equal(deleted, deregistered ? 1 : 0);
   }
 });
+
+test('labels must start with a letter or digit, so none can pass as a config.sh option', async (t) => {
+  const { inject } = await apiApp(t);
+  for (const label of ['--replace', '-x', '.hidden', '_x']) {
+    const res = await inject('POST', '/api/runners', { name: 'new-runner', labels: [label] });
+    assert.equal(res.statusCode, 400, label);
+    assert.match(res.json().error, /start with a letter or digit/, label);
+  }
+});

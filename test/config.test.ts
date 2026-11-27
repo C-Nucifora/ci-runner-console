@@ -84,3 +84,10 @@ test('default runner labels that every create would reject are refused at startu
   }
   assert.deepEqual(load({ RUNNER_DEFAULT_LABELS: ' gpu, linux.x64 ,' }).runners.defaultLabels, ['gpu', 'linux.x64']);
 });
+
+test('a default label that config.sh would read as an option is refused at startup', (t) => {
+  const load = configWith(t);
+  for (const value of ['--replace', 'gpu,-x']) {
+    assert.throws(() => load({ RUNNER_DEFAULT_LABELS: value }), /RUNNER_DEFAULT_LABELS/, value);
+  }
+});

@@ -35,7 +35,7 @@ const createRunnerBody = z.object({
       RUNNER_NAME,
       'Use 1-63 characters: letters, digits, dot, dash or underscore, starting with a letter or digit.',
     ),
-  labels: z.array(z.string().trim().regex(LABEL, 'Labels may use letters, digits, dot, dash and underscore only.')).max(20).default([]),
+  labels: z.array(z.string().trim().regex(LABEL, 'Labels must start with a letter or digit, and may use letters, digits, dot, dash and underscore.')).max(20).default([]),
 });
 
 export class HttpError extends Error {

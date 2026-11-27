@@ -135,3 +135,12 @@ test('list judges ownership and legacy status by the directories the helper is c
   );
   assert.deepEqual({ managed: rows['actions-runner']?.managed, legacy: rows['actions-runner']?.legacy }, { managed: false, legacy: true });
 });
+
+test('create refuses a label that config.sh would read as an option', async (t) => {
+  const helperCopy = await sandboxedHelper(t);
+  for (const labels of ['--replace', '--ephemeral', '-x', 'gpu,--replace', '.hidden', '_x']) {
+    const run = helperCopy.run(['create', 'newone', labels, 'https://github.com/o/r'], 'AABBCCDDEEFFGGHHIIJJKKLLMMNNO\n');
+    assert.equal(run.stdout.trim(), JSON.stringify({ ok: false, error: 'invalid labels' }), `${labels}: ${run.stderr}`);
+    assert.equal(existsSync(join(helperCopy.state, 'newone')), false);
+  }
+});
