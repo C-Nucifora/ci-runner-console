@@ -11,3 +11,10 @@ test('the README names the systemd unit the VM helper creates', () => {
   assert.ok(readme.includes(`\`${pattern.replace('%s', '<name>')}\``), `README mentions ${pattern}`);
   assert.ok(!readme.includes('actions.runner.<scope>.<name>.service'), 'README does not give the legacy unit name as the managed one');
 });
+
+test('the docs say how to make the console trust an internal CA', () => {
+  // CA_BUNDLE only reaches the Python scripts; the Node.js server needs its own setting.
+  const env = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
+  assert.match(env, /^#NODE_EXTRA_CA_CERTS=/m);
+  assert.match(readme, /NODE_EXTRA_CA_CERTS/);
+});

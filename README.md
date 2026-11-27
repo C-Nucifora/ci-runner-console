@@ -132,7 +132,11 @@ maintenance window if the console needs to manage it.
 
 To configure Authentik, set `AUTHENTIK_URL`, `AUTHENTIK_PUBLIC_URL`, `AUTHENTIK_TOKEN`, and the exact
 `REDIRECT_URI`, then run `python3 deploy/authentik-setup.py`. For a deployment
-using an internal CA, set `CA_BUNDLE` to the PEM trust bundle.
+using an internal CA, set `CA_BUNDLE` to the PEM trust bundle. `CA_BUNDLE` only
+reaches the Python scripts: the console server uses Node.js's trust store, so also
+set `NODE_EXTRA_CA_CERTS` in its environment file to a PEM file of that CA, readable
+by the service user and outside `/home` (for the container, pass it with `-e` and
+mount the file).
 
 ## Verification and recovery
 
