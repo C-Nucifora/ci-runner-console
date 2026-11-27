@@ -63,6 +63,7 @@ export class RunnerVm {
     return new Promise<CtlResult>((resolve, reject) => {
       const conn = new Client();
       let settled = false;
+      let ready = false;
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
@@ -80,6 +81,7 @@ export class RunnerVm {
       }, this.cfg.commandTimeoutMs);
 
       conn.on('ready', () => {
+        ready = true;
         conn.exec(payload, (err, stream) => {
           if (err) return finish(() => reject(new VmError(`exec failed: ${err.message}`)));
 
@@ -107,6 +109,13 @@ export class RunnerVm {
 
       conn.on('error', (err) => {
         finish(() => reject(new VmError(`runner VM connection failed: ${err.message}`)));
+      });
+
+      // ssh2 reports a hang-up before the VM's banner as an error, but one after the
+      // banner and before sign-in completes only as 'close'. Once ready, a dropped
+      // connection already settles through the exec callback or stream.
+      conn.on('close', () => {
+        if (!ready) finish(() => reject(new VmError('runner VM closed the connection before it was ready')));
       });
 
       try {

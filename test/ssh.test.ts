@@ -3,8 +3,9 @@ import { generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Duplex } from 'node:stream';
 import { test, type TestContext } from 'node:test';
-import ssh2, { Client } from 'ssh2';
+import ssh2, { Client, type ConnectConfig } from 'ssh2';
 import { RunnerVm, VmError } from '../src/vm/ssh.js';
 
 const hostKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDQEqrVSvETxmhUwPEVYi2aCfP/S0kAU2zvksU79sSSK test-vm';
@@ -30,10 +31,10 @@ function opensshKey(passphrase?: string): string {
     .private;
 }
 
-function vm(privateKeyPath: string) {
+function vm(privateKeyPath: string, timeouts = { connectTimeoutMs: 1000, commandTimeoutMs: 1000 }) {
   return new RunnerVm({
     host: 'vm.example', port: 22, user: 'crc-control', privateKeyPath, hostKey,
-    connectTimeoutMs: 1000, commandTimeoutMs: 1000,
+    ...timeouts,
   });
 }
 
@@ -68,4 +69,28 @@ test('a connection that cannot even start fails as a VM error and leaves no time
   const before = timers();
   await assert.rejects(client.run(['list']), (err) => err instanceof VmError && /Unsupported key format/.test(err.message));
   assert.equal(timers(), before);
+});
+
+test('a VM that hangs up during the handshake fails the call at once, not at the command timeout', async (t) => {
+  const client = vm(await keyFile(t, privateKey()), { connectTimeoutMs: 500, commandTimeoutMs: 4000 });
+  // ssh2 treats a supplied stream as an open socket, so an in-memory peer stands in
+  // for sshd: it sends what it is given, then hangs up as a VM shutting down would.
+  let sends = '';
+  const connect = Client.prototype.connect;
+  t.mock.method(Client.prototype, 'connect', function (this: Client, config: ConnectConfig) {
+    const peer = new Duplex({ allowHalfOpen: false, read() {}, write: (_chunk, _encoding, done) => done() });
+    if (sends) peer.push(sends);
+    peer.push(null);
+    return connect.call(this, { ...config, sock: peer });
+  });
+
+  for (const [when, banner, reason] of [
+    ['after its banner', 'SSH-2.0-OpenSSH_9.9\r\n', /closed the connection before it was ready/],
+    ['before its banner', '', /Connection lost before handshake/],
+  ] as const) {
+    sends = banner;
+    const started = Date.now();
+    await assert.rejects(client.run(['list']), (err) => err instanceof VmError && reason.test(err.message), when);
+    assert.ok(Date.now() - started < 1500, `${when}: settled after ${Date.now() - started} ms`);
+  }
 });
