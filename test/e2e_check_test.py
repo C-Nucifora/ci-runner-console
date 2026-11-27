@@ -92,5 +92,62 @@ class InventoryChecks(unittest.TestCase):
         self.assertEqual(self.e2e.FAIL, [])
 
 
+class FakeConsole:
+    """Answers exercise_runner's requests the way the console would."""
+
+    def __init__(self, e2e, create_status=200, duplicate_error="A runner named {name} already exists.", deletable=True):
+        self.app, self.user = e2e.APP, e2e.TEST_USER
+        self.create_status, self.duplicate_error, self.deletable = create_status, duplicate_error, deletable
+        self.name, self.rows, self.calls = None, {}, []
+
+    def row(self, registration_id, deletable):
+        return {"name": self.name, "state": "online", "local": {"registrationId": registration_id, "enabled": "enabled"},
+                "actions": {"delete": deletable}}
+
+    def get(self, url, **_):
+        self.calls.append(("GET", url))
+        if url == f"{self.app}/api/inventory":
+            return Response(200, {"runners": list(self.rows.values()), "warnings": []})
+        actions = ("create", "stop", "start", "restart", "delete")
+        return Response(200, {"entries": [{"action": f"runner.{action}", "actor": {"username": self.user},
+                                           "target": self.name, "outcome": "success"} for action in actions]})
+
+    def post(self, url, json=None, **_):
+        self.calls.append(("POST", url))
+        if url != f"{self.app}/api/runners":
+            return Response(200, {"active": "inactive" if url.endswith("/stop") else "active"})
+        if self.name is None:
+            self.name = json["name"]
+            if self.create_status >= 400:
+                # The VM provisioned part of the runner before the create failed.
+                self.rows[self.name] = self.row(None, self.deletable)
+                return Response(self.create_status, {"error": "GitHub registration could not be verified"})
+            self.rows[self.name] = self.row(42, True)
+            return Response(200, {"ok": True, "name": self.name, "registrationId": 42})
+        return Response(409, {"error": self.duplicate_error.format(name=json["name"])})
+
+    def delete(self, url, **_):
+        self.calls.append(("DELETE", url))
+        self.rows.pop(url.rsplit("/", 1)[-1], None)
+        return Response(200, {"ok": True})
+
+
+class DuplicateCheck(unittest.TestCase):
+    def setUp(self):
+        self.e2e = load_e2e()
+
+    def test_a_capacity_refusal_does_not_pass_as_a_duplicate_refusal(self):
+        console = FakeConsole(self.e2e, duplicate_error="This VM is already at its configured limit of 3 runner instances.")
+        self.e2e.exercise_runner(console)
+        self.assertTrue(any(name.startswith("duplicate runner refused") for name in self.e2e.FAIL), self.e2e.FAIL)
+
+    def test_a_duplicate_is_refused_whatever_the_case_of_its_name(self):
+        console = FakeConsole(self.e2e)
+        self.e2e.exercise_runner(console)
+        self.assertEqual(self.e2e.FAIL, [])
+        creates = [call for call in console.calls if call == ("POST", f"{self.e2e.APP}/api/runners")]
+        self.assertEqual(len(creates), 3, "the create, then the same name and its upper-case form")
+
+
 if __name__ == "__main__":
     unittest.main()

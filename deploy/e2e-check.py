@@ -186,8 +186,10 @@ def run():
     response.raise_for_status()
     inv = response.json()
     check_inventory(inv, me)
-    if not inv["cap"]["canCreate"]:
-        raise RuntimeError("The test deployment needs verified capacity for one temporary runner")
+    # The console checks capacity before names, so the duplicate check needs a free
+    # slot beyond the temporary runner to reach the name check.
+    if not inv["cap"]["canCreate"] or inv["cap"]["remaining"] < 2:
+        raise RuntimeError("The test deployment needs verified capacity for two runners")
 
     exercise_runner(s)
 
@@ -244,8 +246,11 @@ def exercise_runner(session):
             raise RuntimeError("The test runner did not come online")
         check("registered runner is online", True)
 
-        duplicate = session.post(f"{APP}/api/runners", json={"name": name}, headers=origin, timeout=60)
-        check("duplicate runner refused", duplicate.status_code == 409)
+        refusals = [session.post(f"{APP}/api/runners", json={"name": duplicate}, headers=origin, timeout=60)
+                    for duplicate in (name, name.upper())]
+        errors = [r.json().get("error", "") if r.status_code == 409 else f"HTTP {r.status_code}" for r in refusals]
+        check("duplicate runner refused, whatever the case of its name",
+              all("already exists" in error for error in errors), "; ".join(errors))
         for action, expected in (("stop", "inactive"), ("start", "active"), ("restart", "active")):
             response = session.post(f"{runner_url}/{action}", headers=origin, timeout=330)
             response.raise_for_status()
