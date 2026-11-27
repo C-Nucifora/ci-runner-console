@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 
 // vm/ci-runner-ctl runs as root on the runner VM, so it is never executed here.
 // Its embedded Python snippets are pure functions of their arguments and the state
@@ -37,5 +37,58 @@ test('list reports an unreadable registration record as unknown instead of faili
     const instance = JSON.parse(run.stdout) as { managed: boolean; registrationId: number | null };
     assert.equal(instance.managed, true);
     assert.equal(instance.registrationId, expected, `record ${JSON.stringify(record)}`);
+  }
+});
+
+/**
+ * A copy of the helper that runs as this user inside a temporary directory: its
+ * fixed paths point there, its root check is dropped, and every command that would
+ * change the system is a stub that fails loudly. It can only exercise validation.
+ */
+async function sandboxedHelper(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'ci-runner-ctl-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const dir of ['opt/runners', 'opt/runner-dist', 'state', 'bin']) await mkdir(join(root, dir), { recursive: true });
+  await writeFile(join(root, 'opt/runner-dist/actions-runner-linux-x64-2.336.0.tar.gz'), '');
+  await writeFile(join(root, 'ci-runner-ctl.conf'), 'REGISTRATION_URL=https://github.com/o/r\n');
+  for (const command of ['useradd', 'userdel', 'runuser', 'systemctl', 'chown', 'getent', 'journalctl', 'tar']) {
+    await writeFile(join(root, 'bin', command), `#!/bin/sh\necho "stub ${command} must not run" >&2\nexit 99\n`, { mode: 0o755 });
+  }
+  let script = helper;
+  for (const [from, to] of [
+    ['CONF=/etc/ci-runner-ctl.conf', `CONF='${root}/ci-runner-ctl.conf'`],
+    ['RUNNERS_DIR=/opt/runners', `RUNNERS_DIR='${root}/opt/runners'`],
+    ['LEGACY_DIR=/opt/actions-runner', `LEGACY_DIR='${root}/opt/actions-runner'`],
+    ['DIST_DIR=/opt/runner-dist', `DIST_DIR='${root}/opt/runner-dist'`],
+    ['STATE_DIR=/var/lib/ci-runner-ctl', `STATE_DIR='${root}/state'`],
+    ['[[ $EUID -eq 0 ]] || die "ci-runner-ctl must run as root"', ''],
+  ]) {
+    assert.equal(script.split(from).length, 2, `helper contains ${from} once`);
+    script = script.replace(from, to);
+  }
+  await writeFile(join(root, 'ci-runner-ctl'), script);
+  return {
+    state: join(root, 'state'),
+    run: (args: string[], input: string) =>
+      spawnSync('bash', [join(root, 'ci-runner-ctl'), ...args], {
+        input,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}` },
+      }),
+  };
+}
+
+test('create explains a missing or malformed token instead of exiting silently', async (t) => {
+  const helperCopy = await sandboxedHelper(t);
+  for (const [input, error] of [
+    ['', 'expected token on stdin'],
+    ['\n', 'expected token on stdin'],
+    [`${'A'.repeat(300)}\n`, 'malformed token'],
+    ['bad/char-token-xx\n', 'malformed token'],
+  ] as const) {
+    const run = helperCopy.run(['create', 'newone', '', 'https://github.com/o/r'], input);
+    assert.equal(run.stdout.trim(), JSON.stringify({ ok: false, error }), `stdin ${JSON.stringify(input.slice(0, 20))}: ${run.stderr}`);
+    assert.equal(run.status, 1);
+    assert.equal(existsSync(join(helperCopy.state, 'newone')), false, 'nothing is recorded for the runner');
   }
 });

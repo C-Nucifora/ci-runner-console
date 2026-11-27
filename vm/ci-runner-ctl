@@ -43,16 +43,6 @@ require_name() {
   [[ $1 != *..* && $1 != */* ]] || die "invalid runner name"
 }
 
-# Read a short-lived GitHub token from stdin. Never appears in argv, never logged,
-# never written to disk by us.
-read_token() {
-  local t
-  IFS= read -r t || true
-  [[ -n ${t:-} ]] || die "expected token on stdin"
-  [[ $t =~ ^[A-Za-z0-9._-]{10,255}$ ]] || die "malformed token"
-  printf '%s' "$t"
-}
-
 # ---------------------------------------------------------------- discovery
 
 # Echoes "dir<TAB>name<TAB>unit" for each runner instance present on this VM.
@@ -274,7 +264,11 @@ cmd_create() {
   [[ -f $dist && -r $dist ]] || die "configured runner distribution is unavailable"
 
   local token d=$RUNNERS_DIR/$name account unit record=$STATE_DIR/$name
-  token=$(read_token)
+  # A short-lived GitHub token on stdin: never in argv, never logged, never written
+  # to disk by us. Read here rather than in $(...), where die could not answer.
+  IFS= read -r token || true
+  [[ -n ${token:-} ]] || die "expected token on stdin"
+  [[ $token =~ ^[A-Za-z0-9._-]{10,255}$ ]] || die "malformed token"
   account=$(job_user "$name")
   unit=ci-runner-$name.service
   mkdir -m 0700 "$record" || die "an incomplete operation already exists for $name"
