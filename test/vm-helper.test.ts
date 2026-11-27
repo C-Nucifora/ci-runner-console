@@ -491,6 +491,17 @@ function streamPair(): [Duplex, Duplex] {
 }
 
 /**
+ * An ed25519 key pair. ssh2's generator drops a leading zero byte from about one key
+ * in 150, and neither ssh2 nor ssh-keygen can read such a key, so one is made again.
+ */
+function ed25519Pair() {
+  for (;;) {
+    const pair = ssh2.utils.generateKeyPairSync('ed25519');
+    if (!(ssh2.utils.parseKey(pair.private) instanceof Error)) return pair;
+  }
+}
+
+/**
  * The console's own SSH client against the runner VM's entry point, in memory: an
  * ssh2 server that, like sshd for the console's key, runs the forced command for each
  * exec request, here with its sudo hand-off pointed at the sandboxed helper. The
@@ -503,8 +514,8 @@ async function vmOverSsh(t: TestContext, helperCopy: Awaited<ReturnType<typeof s
   const forcedCommand = join(helperCopy.root, 'ci-runner-ctl-ssh');
   await writeFile(forcedCommand, wrapper.replace(handOff, `exec bash '${join(helperCopy.root, 'ci-runner-ctl')}' "\${ARGS[@]}"`));
 
-  const hostKey = ssh2.utils.generateKeyPairSync('ed25519');
-  const consoleKey = ssh2.utils.generateKeyPairSync('ed25519');
+  const hostKey = ed25519Pair();
+  const consoleKey = ed25519Pair();
   const authorized = (ssh2.utils.parseKey(consoleKey.public) as ParsedKey).getPublicSSH();
   await writeFile(join(helperCopy.root, 'console-key'), consoleKey.private, { mode: 0o600 });
   const commands: string[] = [];

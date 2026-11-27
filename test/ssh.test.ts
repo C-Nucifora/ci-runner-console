@@ -26,9 +26,14 @@ function privateKey(passphrase?: string): string {
 }
 
 // The format ssh-keygen writes by default, which ssh2 parses into a list of keys.
+// ssh2's generator drops a leading zero byte from about one ed25519 key in 150, and
+// neither ssh2 nor ssh-keygen can read such a key, so one is made again.
 function opensshKey(passphrase?: string): string {
-  return ssh2.utils.generateKeyPairSync('ed25519', passphrase ? { passphrase, cipher: 'aes256-ctr', rounds: 4 } : {})
-    .private;
+  for (;;) {
+    const key = ssh2.utils.generateKeyPairSync('ed25519', passphrase ? { passphrase, cipher: 'aes256-ctr', rounds: 4 } : {})
+      .private;
+    if (!(ssh2.utils.parseKey(key, passphrase) instanceof Error)) return key;
+  }
 }
 
 function vm(privateKeyPath: string, timeouts = { connectTimeoutMs: 1000, commandTimeoutMs: 1000 }) {
