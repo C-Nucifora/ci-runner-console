@@ -24,7 +24,9 @@ envfile=/etc/ci-runner-console.env
 unit=/etc/systemd/system/ci-runner-console.service
 dropin=$unit.d/zz-ci-runner-console-release.conf
 [[ -f $envfile ]] || { echo "Missing $envfile" >&2; exit 1; }
-for tool in npm curl python3 flock systemd-run; do command -v "$tool" >/dev/null; done
+for tool in curl python3 flock systemd-run; do
+  command -v "$tool" >/dev/null || { echo "The host is missing a required tool: $tool" >&2; exit 1; }
+done
 runtime=$(systemctl show ci-runner-console.service -p ExecStart --value | sed -nE 's/^\{ path=([^ ;]+) ;.*/\1/p')
 runtime=${runtime:-/usr/bin/node}
 [[ $runtime =~ ^/[A-Za-z0-9._/-]+/node$ && -x $runtime ]] ||
@@ -32,6 +34,8 @@ runtime=${runtime:-/usr/bin/node}
 "$runtime" -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)' ||
   { echo "Node.js 22+ is required for the console runtime" >&2; exit 1; }
 export PATH="$(dirname "$runtime"):$PATH"
+# npm often lives only beside the console's Node, so it is looked for on this PATH.
+command -v npm >/dev/null || { echo "npm was found neither beside $runtime nor on PATH" >&2; exit 1; }
 exec 9>/run/lock/ci-runner-console-deploy
 flock 9
 chown root:root "$envfile"
