@@ -411,8 +411,13 @@ export function registerApiRoutes(
         if (view.local?.serviceInstalled && view.local.active === 'active') await control.stop(name);
         let deregistered = false;
         if (view.github && id === view.github.id) {
-          await registry.deleteRunner(id);
-          deregistered = true;
+          try {
+            await registry.deleteRunner(id);
+            deregistered = true;
+          } catch (err) {
+            // Already removed, e.g. in GitHub's own UI; the listing below confirms it.
+            if (!(err instanceof GitHubApiError && err.status === 404)) throw err;
+          }
         }
         if (id != null && (await registry.listRunners()).some((runner) => runner.id === id)) {
           throw new HttpError(502, 'GitHub has not confirmed removal. Refresh and retry.');

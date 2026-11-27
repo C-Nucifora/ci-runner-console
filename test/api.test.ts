@@ -346,3 +346,36 @@ test('a delete GitHub would refuse fails before the runner is stopped', async (t
   assert.equal(res.statusCode, 403, res.body);
   assert.deepEqual(calls, ['github.removeToken']);
 });
+
+test('a registration GitHub has already removed does not fail the delete', async (t) => {
+  for (const targetVisible of [true, false]) {
+    let deleteAttempted = false;
+    let instances: LocalInstance[] = [managed('r1')];
+    let removed = 0;
+    const { inject } = await apiApp(t, {
+      registry: {
+        listRunners: async () => {
+          if (!deleteAttempted) return [registration('r1')];
+          if (!targetVisible) throw new GitHubApiError('Listing repository runners failed: Not Found', 404);
+          return [];
+        },
+        deleteRunner: async () => {
+          deleteAttempted = true;
+          throw new GitHubApiError('Deleting the runner registration failed: Not Found', 404);
+        },
+      },
+      control: { list: async () => instances, remove: async (name: string) => { removed += 1; instances = []; return { name }; } },
+    });
+    const res = await inject('DELETE', '/api/runners/r1');
+    if (targetVisible) {
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(res.json(), { ok: true, deregistered: false });
+      assert.equal(removed, 1);
+    } else {
+      // Here the 404 meant the credential can no longer see the target, as the listing shows.
+      assert.equal(res.statusCode, 404, res.body);
+      assert.match(res.json().error, /^Listing repository runners failed/);
+      assert.equal(removed, 0);
+    }
+  }
+});
