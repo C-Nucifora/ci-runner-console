@@ -62,3 +62,10 @@ install -o root -g root -m 0600 "$stage/config" /etc/ci-runner-ctl.conf
 install -o root -g root -m 0755 "$base/ci-runner-ctl" /usr/local/sbin/ci-runner-ctl
 install -o root -g root -m 0755 "$base/ci-runner-ctl-ssh" /usr/local/sbin/ci-runner-ctl-ssh
 /usr/local/sbin/ci-runner-ctl headroom
+
+# The runner needs ICU, which minimal images lack; without it config.sh fails and no
+# runner can be created. Installing distribution packages is left to the administrator.
+if command -v ldconfig >/dev/null && [[ $(ldconfig -p 2>/dev/null) != *libicuuc.so* ]]; then
+  echo "Warning: this VM has no ICU library (libicu), which the GitHub runner needs, so creating runners will fail." >&2
+  echo "Install the runner's dependencies first, for example with bin/installdependencies.sh from $dist, run as root." >&2
+fi

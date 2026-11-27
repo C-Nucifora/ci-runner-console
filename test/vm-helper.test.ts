@@ -46,7 +46,7 @@ test('list reports an unreadable registration record as unknown instead of faili
  * fixed paths point there, its root check is dropped, and every command that would
  * change the system is a stub that fails loudly. It can only exercise validation.
  */
-async function sandboxedHelper(t: TestContext, options: { accounts?: boolean; systemctl?: boolean } = {}) {
+async function sandboxedHelper(t: TestContext, options: { accounts?: boolean; systemctl?: boolean; configSh?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'ci-runner-ctl-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const dir of ['opt/runners', 'opt/runner-dist', 'state', 'bin', 'users', 'systemd']) await mkdir(join(root, dir), { recursive: true });
@@ -63,6 +63,19 @@ async function sandboxedHelper(t: TestContext, options: { accounts?: boolean; sy
       getent: `[ "$1" = passwd ] && [ -e "${users}/$2" ] && { echo "$2:x:999:999::/:/usr/sbin/nologin"; exit 0; }; exit 2`,
       useradd: `for account; do :; done; touch "${users}/$account"; echo "useradd $account" >> "${log}"`,
       userdel: `rm -f "${users}/$1"; echo "userdel $1" >> "${log}"`,
+    };
+    for (const [command, body] of Object.entries(stubs)) {
+      await writeFile(join(root, 'bin', command), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    }
+  }
+  if (options.configSh !== undefined) {
+    // An unpacked runner whose config.sh does what the test says, run as if by runuser.
+    const configSh = join(root, 'config.sh');
+    await writeFile(configSh, `#!/bin/sh\n${options.configSh}\n`, { mode: 0o755 });
+    const stubs = {
+      tar: `while [ "$1" != -C ]; do shift; done; mkdir -p "$2/bin"; echo '#!/bin/sh' > "$2/bin/runsvc.sh"; cp "${configSh}" "$2/config.sh"`,
+      chown: 'exit 0',
+      runuser: 'shift 2; [ "$1" = -- ] && shift; exec "$@"',
     };
     for (const [command, body] of Object.entries(stubs)) {
       await writeFile(join(root, 'bin', command), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
@@ -209,4 +222,15 @@ test('restarting a stopped runner also brings it back after a reboot', async (t)
     'systemctl restart ci-runner-build-1.service',
     'systemctl enable ci-runner-build-1.service',
   ]);
+});
+
+test('a create whose config.sh fails before registering says so', async (t) => {
+  const helperCopy = await sandboxedHelper(t, {
+    accounts: true,
+    configSh: 'echo "Libicu\'s dependencies is missing for Dotnet Core 6.0" >&2; exit 1',
+  });
+  const run = helperCopy.run(['create', 'build-7', '', 'https://github.com/o/r'], token);
+  assert.match(run.stdout, /runner configuration failed before registration/, run.stdout);
+  // config.sh's own explanation goes to stderr, which the console logs.
+  assert.match(run.stderr, /Libicu's dependencies is missing/);
 });

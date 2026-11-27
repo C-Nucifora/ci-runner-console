@@ -314,6 +314,11 @@ cmd_create() {
   ' runner-config "${args[@]}" 9>&- >&2); then
     configured=false
   fi
+  # Without .runner, config.sh failed before registering (missing libraries, a bad
+  # token, no network); its own explanation is on stderr.
+  if [[ $configured != true && ! -e $d/.runner ]]; then
+    die "runner configuration failed before registration (config.sh's output says why); the runner directory was retained"
+  fi
   # Inspect the result as the job user. No job has started under this account yet.
   id=$(cd "$d" && runuser -u "$account" -- python3 -c '
 import json

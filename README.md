@@ -114,7 +114,9 @@ deploy only the new release and the one it replaced are kept; deploy an older
 commit to go further back.
 
 On the runner VM, copy the three files under `vm/` to a private directory
-and run the installer with sudo. Feed it the console's public SSH key.
+and run the installer with sudo. Feed it the console's public SSH key. On a
+minimal image, first install the GitHub runner's own dependencies (its
+`bin/installdependencies.sh`); the installer warns if the ICU library is missing.
 
 ```bash
 sudo REGISTRATION_URL=https://github.com/OWNER/REPO MAX_RUNNERS=3   bash ./install-vm.sh < console.pub

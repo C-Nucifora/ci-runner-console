@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
@@ -43,5 +43,15 @@ test('the VM installer says which parameter it refused', () => {
     assert.equal(run.status, 1, JSON.stringify(env));
     assert.equal(run.stdout, '');
     assert.match(run.stderr, named, JSON.stringify(env));
+  }
+});
+
+test('the VM installer warns when the VM lacks the ICU library the runner needs', () => {
+  const probe = /\n(# The runner needs ICU[\s\S]*?\nfi\n)/.exec(installer)?.[1];
+  assert.ok(probe, 'installer checks for ICU');
+  for (const [libraries, warned] of [['\tlibicuuc.so.74 (libc6,x86-64) => /lib/libicuuc.so.74', false], ['\tlibc.so.6 (libc6,x86-64) => /lib/libc.so.6', true]] as const) {
+    const run: SpawnSyncReturns<string> = spawnSync('bash', ['-c', `set -euo pipefail\nldconfig() { printf '%s\\n' ${JSON.stringify(libraries)}; }\ndist=/opt/runner-dist/runner.tar.gz\n${probe}`], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(/ICU/.test(run.stderr), warned, run.stderr);
   }
 });
