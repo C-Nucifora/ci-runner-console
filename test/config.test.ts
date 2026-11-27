@@ -61,3 +61,18 @@ test('PUBLIC_BASE_URL values that could never be the console\'s address are refu
     assert.equal(load({ PUBLIC_BASE_URL: value }).publicBaseUrl, value.replace(/\/+$/, ''), value);
   }
 });
+
+test('timer settings longer than Node can wait are refused at startup, naming the setting', (t) => {
+  const load = configWith(t);
+  for (const name of [
+    'RUNNER_VM_CONNECT_TIMEOUT_MS',
+    'RUNNER_VM_COMMAND_TIMEOUT_MS',
+    'POLL_INTERVAL_MS',
+    'GITHUB_REQUEST_TIMEOUT_MS',
+    'OIDC_REQUEST_TIMEOUT_MS',
+  ]) {
+    // Node would run a longer timer after 1 ms, timing out every call at once.
+    assert.throws(() => load({ [name]: '9999999999' }), new RegExp(`${name} must be at most 2147483647`), name);
+    assert.doesNotThrow(() => load({ [name]: '2147483647' }), name);
+  }
+});

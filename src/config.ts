@@ -16,6 +16,18 @@ function secret(name: string): string | undefined {
 
 const nonEmpty = z.string().trim().min(1);
 
+/**
+ * A duration for a timer. Node runs any timer longer than 2^31-1 ms (about 24.8
+ * days) after 1 ms, and browsers wrap it, so a larger value cannot mean what it says.
+ */
+const milliseconds = (variable: string, fallback: number) =>
+  z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(2_147_483_647, `${variable} must be at most 2147483647 ms (about 24.8 days)`)
+    .default(fallback);
+
 const schema = z.object({
   host: z.string().default('0.0.0.0'),
   port: z.coerce.number().int().min(1).max(65535).default(8080),
@@ -38,7 +50,7 @@ const schema = z.object({
     /** If non-empty, the user must hold at least one of these Authentik groups. */
     allowedGroups: z.array(z.string()).default([]),
     /** Deadline for each discovery or token request, so a hung provider fails the sign-in. */
-    requestTimeoutMs: z.coerce.number().int().positive().default(30_000),
+    requestTimeoutMs: milliseconds('OIDC_REQUEST_TIMEOUT_MS', 30_000),
   }),
 
   github: z.object({
@@ -51,7 +63,7 @@ const schema = z.object({
     runnerGroup: z.string().trim().optional(),
     apiBaseUrl: z.string().url().default('https://api.github.com'),
     /** Deadline for each GitHub request, body included, so a hung GitHub fails the call. */
-    requestTimeoutMs: z.coerce.number().int().positive().default(30_000),
+    requestTimeoutMs: milliseconds('GITHUB_REQUEST_TIMEOUT_MS', 30_000),
   }),
 
   vm: z.object({
@@ -65,8 +77,8 @@ const schema = z.object({
      * and the runner VM sits on a flat network the control plane does not own.
      */
     hostKey: nonEmpty,
-    connectTimeoutMs: z.coerce.number().int().positive().default(15_000),
-    commandTimeoutMs: z.coerce.number().int().positive().default(180_000),
+    connectTimeoutMs: milliseconds('RUNNER_VM_CONNECT_TIMEOUT_MS', 15_000),
+    commandTimeoutMs: milliseconds('RUNNER_VM_COMMAND_TIMEOUT_MS', 180_000),
   }),
 
   runners: z.object({
@@ -77,7 +89,7 @@ const schema = z.object({
   }),
 
   auditLogPath: nonEmpty.default('/var/lib/ci-runner-console/audit.jsonl'),
-  pollIntervalMs: z.coerce.number().int().positive().default(15_000),
+  pollIntervalMs: milliseconds('POLL_INTERVAL_MS', 15_000),
 });
 
 export type Config = z.infer<typeof schema>;
