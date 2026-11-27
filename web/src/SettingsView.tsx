@@ -1,31 +1,27 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { Banner, Section } from './components';
+import { loadSettings } from './settingsLoader';
 import type { AuditEntry, HealthCheck, Me, SettingsGroup } from './types';
 
 export function SettingsView({ me }: { me: Me | null }) {
   const [checks, setChecks] = useState<HealthCheck[] | null>(null);
   const [groups, setGroups] = useState<SettingsGroup[] | null>(null);
   const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
+  const [errors, setErrors] = useState<string[]>([]);
+  // The page runs its health checks as soon as it opens.
+  const [checking, setChecking] = useState(true);
 
   async function load(probe: boolean) {
-    setError(null);
+    setErrors([]);
     if (probe) setChecking(true);
-    try {
-      const [s, a] = await Promise.all([api.settings(), api.audit(300)]);
-      setGroups(s.groups);
-      setEntries(a.entries);
-      if (probe) {
-        const h = await api.health();
-        setChecks(h.checks);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setChecking(false);
-    }
+    const loaded = await loadSettings(api, probe);
+    if (loaded.groups) setGroups(loaded.groups);
+    if (loaded.entries) setEntries(loaded.entries);
+    // Cards from an earlier check would be stale, so a probe that failed clears them.
+    if (probe) setChecks(loaded.checks ?? null);
+    setErrors(loaded.errors);
+    setChecking(false);
   }
 
   useEffect(() => {
@@ -37,7 +33,11 @@ export function SettingsView({ me }: { me: Me | null }) {
 
   return (
     <>
-      {error ? <Banner tone="critical">{error}</Banner> : null}
+      {errors.map((message) => (
+        <Banner key={message} tone="critical">
+          {message}
+        </Banner>
+      ))}
       {failing.length > 0 ? (
         <Banner
           tone="critical"
@@ -81,7 +81,7 @@ export function SettingsView({ me }: { me: Me | null }) {
           ))}
           {checks === null ? (
             <div className="card">
-              <div className="empty">Running checks…</div>
+              <div className="empty">{checking ? 'Running checks…' : 'The health checks could not be run.'}</div>
             </div>
           ) : null}
         </div>
