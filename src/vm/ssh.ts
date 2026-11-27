@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { Client } from 'ssh2';
+// utils is not a named export Node can see in ssh2's CommonJS build.
+import ssh2, { Client, type ParsedKey } from 'ssh2';
 import type { Config } from '../config.js';
 import { parseHostKey } from './hostkey.js';
 
@@ -34,6 +35,16 @@ export class RunnerVm {
 
   constructor(private readonly cfg: Config['vm']) {
     this.#privateKey = readFileSync(cfg.privateKeyPath);
+    // ssh2 would only parse the key on the first connection, so a corrupt, public or
+    // passphrase-protected key would otherwise pass startup and fail every call.
+    const parsed = ssh2.utils.parseKey(this.#privateKey) as ParsedKey | ParsedKey[] | Error;
+    const key = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!key || key instanceof Error || !key.getPrivatePEM()) {
+      throw new Error(
+        `RUNNER_VM_KEY_PATH (${cfg.privateKeyPath}) does not hold an unencrypted private key` +
+          (key instanceof Error ? `: ${key.message}` : ''),
+      );
+    }
     this.#expectedHostKey = parseHostKey(cfg.hostKey).blob;
   }
 
@@ -98,21 +109,26 @@ export class RunnerVm {
         finish(() => reject(new VmError(`runner VM connection failed: ${err.message}`)));
       });
 
-      conn.connect({
-        host: this.cfg.host,
-        port: this.cfg.port,
-        username: this.cfg.user,
-        privateKey: this.#privateKey,
-        readyTimeout: this.cfg.connectTimeoutMs,
-        // The runner VM shares a flat LAN with everything else and the control plane
-        // does not own that network, so the host key is pinned rather than trusted
-        // on first use.
-        hostVerifier: (key: Buffer) =>
-          key.length === this.#expectedHostKey.length &&
-          timingSafeEqual(key, this.#expectedHostKey),
-        // Nothing here should ever need an interactive prompt.
-        tryKeyboard: false,
-      });
+      try {
+        conn.connect({
+          host: this.cfg.host,
+          port: this.cfg.port,
+          username: this.cfg.user,
+          privateKey: this.#privateKey,
+          readyTimeout: this.cfg.connectTimeoutMs,
+          // The runner VM shares a flat LAN with everything else and the control plane
+          // does not own that network, so the host key is pinned rather than trusted
+          // on first use.
+          hostVerifier: (key: Buffer) =>
+            key.length === this.#expectedHostKey.length &&
+            timingSafeEqual(key, this.#expectedHostKey),
+          // Nothing here should ever need an interactive prompt.
+          tryKeyboard: false,
+        });
+      } catch (err) {
+        // ssh2 checks its options synchronously, before any socket exists.
+        finish(() => reject(new VmError(`runner VM connection failed: ${err instanceof Error ? err.message : String(err)}`)));
+      }
     });
   }
 
