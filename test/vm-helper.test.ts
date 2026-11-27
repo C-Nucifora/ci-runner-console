@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -233,4 +233,229 @@ test('a create whose config.sh fails before registering says so', async (t) => {
   assert.match(run.stdout, /runner configuration failed before registration/, run.stdout);
   // config.sh's own explanation goes to stderr, which the console logs.
   assert.match(run.stderr, /Libicu's dependencies is missing/);
+});
+
+/** The helper's one-line JSON refusal for `error`. */
+const refusal = (error: string) => JSON.stringify({ ok: false, error });
+
+/** A runner directory the helper created and recorded, optionally with its unit installed. */
+async function managedRunner(helperCopy: { root: string; state: string }, name: string, options: { unit?: boolean } = {}) {
+  await mkdir(join(helperCopy.root, 'opt/runners', name));
+  await mkdir(join(helperCopy.state, name));
+  await writeFile(join(helperCopy.state, name, 'owner'), `${jobAccount(name)}\n`);
+  if (options.unit) await writeFile(join(helperCopy.root, 'systemd', `ci-runner-${name}.service`), '[Service]\n');
+}
+
+const jobAccount = (name: string) => `crcjob_${createHash('sha256').update(name).digest('hex').slice(0, 20)}`;
+
+test('every subcommand refuses the wrong number of arguments and unsafe runner names', async (t) => {
+  const helperCopy = await sandboxedHelper(t);
+  for (const [args, error] of [
+    [[], 'no subcommand'],
+    [['frobnicate'], 'unknown subcommand'],
+    [['list', 'x'], 'list takes no arguments'],
+    [['headroom', 'x'], 'headroom takes no arguments'],
+    [['status'], 'status takes 1 argument'],
+    [['logs'], 'logs takes 1-2 arguments'],
+    [['logs', 'r1', '10', 'x'], 'logs takes 1-2 arguments'],
+    [['start'], 'start takes 1 argument'],
+    [['stop', 'r1', 'r2'], 'stop takes 1 argument'],
+    [['restart'], 'restart takes 1 argument'],
+    [['create', 'r1', ''], 'create takes 3-4 arguments'],
+    [['create', 'r1', '', 'https://github.com/o/r', '', 'x'], 'create takes 3-4 arguments'],
+    [['remove'], 'remove takes 1 argument'],
+    // A name is a path under the runners directory, and an argument to config.sh.
+    ...['-x', '--help', '..', 'a..b', 'a/b', '../etc', '.hidden', '', 'x'.repeat(64), 'a b', 'a\nb'].map(
+      (name) => [['status', name], 'invalid runner name'] as const,
+    ),
+    ...['logs', 'start', 'stop', 'restart', 'remove'].map((op) => [[op, '../etc'], 'invalid runner name'] as const),
+    [['create', '--url', '', 'https://github.com/o/r'], 'invalid runner name'],
+    [['logs', 'r1', 'abc'], 'invalid line count'],
+    [['logs', 'r1', '12345'], 'invalid line count'],
+    [['logs', 'r1', '-1'], 'invalid line count'],
+  ] as const) {
+    const run = helperCopy.run([...args], '');
+    assert.equal(run.stdout.trim(), refusal(error), `${JSON.stringify(args)}: ${run.stderr}`);
+    assert.equal(run.status, 1, JSON.stringify(args));
+  }
+});
+
+test('create refuses a target, group, capacity or name the VM was not set up for, before it changes anything', async (t) => {
+  const helperCopy = await sandboxedHelper(t, { accounts: true });
+  const runners = join(helperCopy.root, 'opt/runners');
+  const attempt = (args: string[]) => helperCopy.run(['create', ...args], token);
+  const unchanged = (what: string, name = 'build-1') => {
+    assert.deepEqual(helperCopy.accounts(), [], `${what}: no job account was made`);
+    assert.equal(existsSync(join(helperCopy.state, name)), false, `${what}: nothing was recorded`);
+    assert.equal(existsSync(join(runners, name)), false, `${what}: no runner directory was made`);
+  };
+
+  for (const [what, args, error] of [
+    ['another repository', ['build-1', '', 'https://github.com/o/other'], 'registration target does not match VM configuration'],
+    ['another host', ['build-1', '', 'https://github.example/o/r'], 'registration target does not match VM configuration'],
+    ['a runner group the VM does not use', ['build-1', '', 'https://github.com/o/r', 'Default'], 'runner group does not match VM configuration'],
+  ] as const) {
+    assert.equal(attempt([...args]).stdout.trim(), refusal(error), what);
+    unchanged(what);
+  }
+
+  // Names are unique whatever their case, including the pre-existing runner's.
+  await mkdir(join(helperCopy.root, 'opt/actions-runner'));
+  await writeFile(join(helperCopy.root, 'opt/actions-runner/config.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  await mkdir(join(runners, 'Build-1'));
+  for (const name of ['build-1', 'BUILD-1', 'Actions-Runner']) {
+    assert.equal(attempt([name, '', 'https://github.com/o/r']).stdout.trim(), refusal(`a runner instance named ${name} already exists`), name);
+    unchanged(name, name === 'build-1' ? name : 'none');
+  }
+
+  // MAX_RUNNERS (3 by default) counts every instance on the VM.
+  await writeFile(join(runners, 'Build-1', 'config.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  await mkdir(join(runners, 'by-hand'));
+  await writeFile(join(runners, 'by-hand', 'config.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  assert.equal(attempt(['build-2', '', 'https://github.com/o/r']).stdout.trim(), refusal('runner cap reached (3/3)'));
+  unchanged('at the cap', 'build-2');
+
+  await rm(join(runners, 'by-hand'), { recursive: true });
+  await rm(join(helperCopy.root, 'opt/runner-dist/actions-runner-linux-x64-2.336.0.tar.gz'));
+  assert.equal(attempt(['build-2', '', 'https://github.com/o/r']).stdout.trim(), refusal('configured runner distribution is unavailable'));
+  unchanged('without the runner distribution', 'build-2');
+});
+
+test('create provisions a runner under its own account, with the token only in the environment config.sh reads', async (t) => {
+  // config.sh reports how it was called, then registers as GitHub would.
+  const helperCopy = await sandboxedHelper(t, {
+    accounts: true,
+    configSh: [
+      'printf "%s\\n" "$@" > args',
+      'printf "%s" "$ACTIONS_RUNNER_INPUT_TOKEN" > token-seen',
+      'echo \'{"agentId": 4242}\' > .runner',
+      'touch .credentials',
+    ].join('\n'),
+  });
+  const calls = join(helperCopy.root, 'systemctl.log');
+  await writeFile(join(helperCopy.root, 'bin', 'systemctl'), `#!/bin/sh\necho "$*" >> "${calls}"\n[ "$1" = is-active ] && echo active\nexit 0\n`, { mode: 0o755 });
+  await writeFile(join(helperCopy.root, 'ci-runner-ctl.conf'), "REGISTRATION_URL=https://github.com/o/r\nRUNNER_GROUP='Linux builders'\n");
+
+  const run = helperCopy.run(['create', 'build-1', 'gpu,linux', 'https://github.com/o/r', 'Linux builders'], token);
+  assert.equal(run.status, 0, `${run.stdout} ${run.stderr}`);
+  const dir = join(helperCopy.root, 'opt/runners/build-1');
+  // What RunnerVmControl.create reads back.
+  assert.deepEqual(JSON.parse(run.stdout), {
+    ok: true, name: 'build-1', dir, unit: 'ci-runner-build-1.service', active: 'active', registrationId: 4242,
+  });
+
+  const account = jobAccount('build-1');
+  assert.deepEqual(helperCopy.accounts(), [`useradd ${account}`]);
+  assert.equal(readFileSync(join(dir, 'token-seen'), 'utf8'), token.trim());
+  const args = readFileSync(join(dir, 'args'), 'utf8').trim().split('\n');
+  assert.deepEqual(args, [
+    '--unattended', '--url', 'https://github.com/o/r', '--name', 'build-1', '--work', '_work',
+    '--labels', 'gpu,linux', '--runnergroup', 'Linux builders',
+  ]);
+  assert.ok(!args.some((arg) => arg.includes(token.trim())), 'the token is never an argument');
+  assert.equal(readFileSync(join(helperCopy.state, 'build-1', 'owner'), 'utf8'), `${account}\n`);
+  assert.equal(readFileSync(join(helperCopy.state, 'build-1', 'registration'), 'utf8'), '4242\n');
+
+  const unit = readFileSync(join(helperCopy.root, 'systemd', 'ci-runner-build-1.service'), 'utf8');
+  for (const line of [`User=${account}`, `Group=${account}`, `WorkingDirectory=${dir}`, `ExecStart=${dir}/runsvc.sh`, 'NoNewPrivileges=yes']) {
+    assert.ok(unit.split('\n').includes(line), `the unit has ${line}`);
+  }
+  const systemctl = readFileSync(calls, 'utf8').trim().split('\n');
+  assert.deepEqual(systemctl.filter((call) => !call.startsWith('is-active')), ['daemon-reload', 'enable --now ci-runner-build-1.service']);
+
+  // The new runner is listed as the console expects to find it.
+  const list = helperCopy.run(['list'], '');
+  assert.equal(list.status, 0, list.stderr);
+  const [row] = JSON.parse(list.stdout).instances as Record<string, unknown>[];
+  assert.deepEqual(
+    { name: row?.name, managed: row?.managed, registered: row?.registered, registrationId: row?.registrationId, serviceInstalled: row?.serviceInstalled, legacy: row?.legacy },
+    { name: 'build-1', managed: true, registered: true, registrationId: 4242, serviceInstalled: true, legacy: false },
+  );
+});
+
+test('remove takes away the service, the job account, the runner directory and the record', async (t) => {
+  for (const installed of [true, false]) {
+    const helperCopy = await sandboxedHelper(t, { accounts: true, systemctl: true });
+    await managedRunner(helperCopy, 'build-1', { unit: installed });
+    await writeFile(join(helperCopy.root, 'users', jobAccount('build-1')), '');
+    const run = helperCopy.run(['remove', 'build-1'], '');
+    assert.equal(run.stdout.trim(), JSON.stringify({ ok: true, name: 'build-1' }), `unit installed: ${installed}: ${run.stderr}`);
+    assert.deepEqual(
+      helperCopy.systemctl(),
+      installed
+        ? ['systemctl stop ci-runner-build-1.service', 'systemctl disable ci-runner-build-1.service', 'systemctl daemon-reload']
+        : ['systemctl daemon-reload'],
+    );
+    assert.deepEqual(helperCopy.accounts(), [`userdel ${jobAccount('build-1')}`]);
+    for (const path of ['systemd/ci-runner-build-1.service', 'opt/runners/build-1', 'state/build-1']) {
+      assert.equal(existsSync(join(helperCopy.root, path)), false, `${path} is gone (unit installed: ${installed})`);
+    }
+  }
+});
+
+test('the helper never changes or reads the journal of a runner it does not manage', async (t) => {
+  const helperCopy = await sandboxedHelper(t, { systemctl: true });
+  // The pre-existing runner and a runner set up by hand: both unmanaged.
+  for (const dir of ['opt/actions-runner', 'opt/runners/by-hand']) {
+    await mkdir(join(helperCopy.root, dir));
+    await writeFile(join(helperCopy.root, dir, 'config.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  }
+  // A managed runner whose create stopped before its unit was installed.
+  await managedRunner(helperCopy, 'build-1');
+  for (const [name, error] of [
+    ['actions-runner', 'this runner is outside the managed VM inventory'],
+    ['by-hand', 'this runner is outside the managed VM inventory'],
+    ['build-1', 'runner build-1 has no installed service'],
+    ['ghost', 'no such runner instance: ghost'],
+  ] as const) {
+    for (const op of ['start', 'stop', 'restart', 'logs', ...(name === 'build-1' ? [] : ['remove'])]) {
+      const run = helperCopy.run([op, name], '');
+      assert.equal(run.stdout.trim(), refusal(error), `${op} ${name}: ${run.stderr}`);
+    }
+  }
+  assert.deepEqual(helperCopy.systemctl().filter((call) => !call.startsWith('systemctl list-unit-files')), [], 'no service was touched');
+  assert.ok(existsSync(join(helperCopy.root, 'opt/actions-runner/config.sh')) && existsSync(join(helperCopy.root, 'opt/runners/by-hand/config.sh')));
+});
+
+test('logs returns the runner\'s journal lines', async (t) => {
+  const helperCopy = await sandboxedHelper(t);
+  await managedRunner(helperCopy, 'build-1', { unit: true });
+  const calls = join(helperCopy.root, 'journalctl.log');
+  await writeFile(
+    join(helperCopy.root, 'bin', 'journalctl'),
+    `#!/bin/sh\necho "$*" > "${calls}"\nprintf '%s\\n' '2026-11-28T10:00:00+0000 vm runsvc.sh[1]: Listening for Jobs' '2026-11-28T10:00:01+0000 vm runsvc.sh[1]: "quoted" \\ text'\n`,
+    { mode: 0o755 },
+  );
+  const run = helperCopy.run(['logs', 'build-1', '50'], '');
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), {
+    ok: true,
+    lines: ['2026-11-28T10:00:00+0000 vm runsvc.sh[1]: Listening for Jobs', '2026-11-28T10:00:01+0000 vm runsvc.sh[1]: "quoted" \\ text'],
+  });
+  assert.equal(readFileSync(calls, 'utf8').trim(), '-u ci-runner-build-1.service -n 50 --no-pager -o short-iso');
+});
+
+test('only one change runs on the VM at a time, while reads carry on', async (t) => {
+  const helperCopy = await sandboxedHelper(t, { systemctl: true });
+  await managedRunner(helperCopy, 'build-1', { unit: true });
+  // Another helper process, mid-change, holds the lock.
+  const holder = spawn('flock', ['-n', join(helperCopy.state, 'mutation.lock'), 'sh', '-c', 'echo held; cat > /dev/null'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => holder.kill());
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout.once('data', () => resolve());
+    holder.once('exit', (code) => reject(new Error(`the lock could not be taken (${code})`)));
+  });
+  for (const args of [['start', 'build-1'], ['stop', 'build-1'], ['restart', 'build-1'], ['remove', 'build-1'], ['create', 'build-2', '', 'https://github.com/o/r']]) {
+    const run = helperCopy.run(args, token);
+    assert.equal(run.stdout.trim(), refusal('another VM mutation is in progress'), args.join(' '));
+  }
+  assert.deepEqual(helperCopy.systemctl(), [], 'nothing was changed while the lock was held');
+  const list = helperCopy.run(['list'], '');
+  assert.equal(list.status, 0, list.stderr);
+  assert.equal(JSON.parse(list.stdout).instances.length, 1);
+
+  holder.stdin.end();
+  await new Promise((resolve) => holder.once('exit', resolve));
+  const stop = helperCopy.run(['stop', 'build-1'], '');
+  assert.equal(stop.status, 0, `${stop.stdout} ${stop.stderr}`);
 });
