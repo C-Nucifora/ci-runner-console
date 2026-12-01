@@ -1,312 +1,165 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import { ATTENTION_STATES, Banner, HeadroomStrip, Section, STATE, StateBadge } from './components';
+import { ATTENTION_STATES, Banner, HeadroomStrip, StateBadge } from './components';
+import { ACTION_LABEL, planBatch, type BatchAction, type BatchProgress, type BatchResult } from './batch';
 import type { Inventory, Me, RunnerView } from './types';
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
-/** GitHub adds these itself; showing them as ordinary labels implies we chose them. */
 const AUTOMATIC_LABELS = new Set(['self-hosted', 'Linux', 'X64', 'Windows', 'macOS', 'ARM64']);
-
 export type Action = 'start' | 'stop' | 'restart';
+type Filter = 'all' | 'online' | 'busy' | 'stopped' | 'attention';
 
 interface Props {
   inventory: Inventory | null;
   me: Me | null;
   busy: string | null;
+  batch: BatchProgress | null;
   onAction: (name: string, action: Action) => void;
-  onDelete: (name: string) => void;
   onCreate: (name: string, labels: string[]) => Promise<void>;
+  onBatch: (names: string[], action: BatchAction) => Promise<BatchResult[]>;
+  onCancelBatch: () => void;
+  onDismissBatch: () => void;
+  onRefresh: () => Promise<void>;
 }
 
-export function RunnersView({ inventory, me, busy, onAction, onDelete, onCreate }: Props) {
+export function RunnersView({ inventory, me, busy, batch, onAction, onCreate, onBatch, onCancelBatch, onDismissBatch, onRefresh }: Props) {
   const [adding, setAdding] = useState(false);
   const [logs, setLogs] = useState<{ name: string; lines: string[] } | null>(null);
   const [logError, setLogError] = useState<string | null>(null);
-
-  const groups = useMemo(() => groupRunners(inventory?.runners ?? []), [inventory]);
-  const counts = useMemo(() => countStates(inventory?.runners ?? []), [inventory]);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<Filter>('all');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirm, setConfirm] = useState<{ action: BatchAction; names: string[] } | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const selectAll = useRef<HTMLInputElement>(null);
+  const runners = inventory?.runners ?? [];
+  const visible = useMemo(() => (inventory?.runners ?? []).filter(r => {
+    const text = [r.name, ...(r.github?.labels ?? []), r.local?.unit ?? ''].join(' ').toLowerCase();
+    return text.includes(query.toLowerCase()) && (filter === 'all' || (filter === 'attention' ? ATTENTION_STATES.includes(r.state) : r.state === filter));
+  }).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })), [inventory, query, filter]);
+  const selectable = visible.filter(r => !r.protectedRunner && Object.values(r.actions).some(Boolean));
+  const chosen = selectable.filter(r => selected.has(r.name));
+  // Actions are scoped to visible rows, even if polling removes or protects a row.
+  const effectiveSelection = new Set(chosen.map(r => r.name));
+  useEffect(() => {
+    if (selectAll.current) selectAll.current.indeterminate = chosen.length > 0 && chosen.length < selectable.length;
+  }, [chosen.length, selectable.length]);
 
   async function showLogs(name: string) {
     setLogError(null);
-    try {
-      const { lines } = await api.logs(name);
-      setLogs({ name, lines });
-    } catch (err) {
-      setLogError(err instanceof Error ? err.message : String(err));
-    }
+    try { setLogs({ name, lines: (await api.logs(name)).lines }); }
+    catch (err) { setLogError(err instanceof Error ? err.message : String(err)); }
   }
-
-  if (!inventory) {
-    return (
-      <div className="card">
-        <div className="empty">Loading runners…</div>
-      </div>
-    );
+  function changeFilter(next: Filter) { setFilter(next); setSelected(new Set()); }
+  function requestAction(name: string, action: BatchAction) {
+    if (action === 'start') onAction(name, action);
+    else setConfirm({ action, names: [name] });
   }
+  if (!inventory) return <div className="empty" role="status">Loading runners…</div>;
 
-  const attention = groups.attention;
-
-  return (
-    <>
-      {/* Problems get their own region above everything, so they are never something
-          you have to scan a table to notice. */}
-      {attention.length > 0 ? (
-        <Banner
-          tone={attention.some((r) => STATE[r.state].tone === 'critical') ? 'critical' : 'warning'}
-          hint="A runner is out of step between GitHub and the CI VM. Each one is listed below with what to do about it."
-        >
-          <strong>
-            {attention.length} runner{attention.length === 1 ? '' : 's'} need
-            {attention.length === 1 ? 's' : ''} attention
-          </strong>
-        </Banner>
-      ) : null}
-
-      {inventory.warnings.map((w) => (
-        <Banner key={w} tone="warning">
-          {w}
-        </Banner>
-      ))}
-
-      {logError ? (
-        <Banner tone="critical" hint={logError}>
-          Could not read the service log
-        </Banner>
-      ) : null}
-
-      <div className="card summary">
-        <span className="stat">
-          <span className="dot" style={{ background: 'var(--status-good)' }} />
-          <b>{counts.online}</b> online
-        </span>
-        <span className="stat">
-          <span className="dot" style={{ background: 'var(--seq-fill)' }} />
-          <b>{counts.busy}</b> busy
-        </span>
-        <span className="stat">
-          <span className="dot" style={{ background: 'var(--baseline)' }} />
-          <b>{counts.stopped}</b> stopped
-        </span>
-        <span className="stat">
-          <span className="dot" style={{ background: 'var(--status-warning)' }} />
-          <b>{counts.attention}</b> need attention
-        </span>
-
-        <span className="spacer" />
-
-        <span className="capacity-pill" data-full={!inventory.cap.canCreate}>
-          <span className="bar">
-            <span
-              style={{
-                width: `${Math.min(100, (inventory.cap.used / Math.max(1, inventory.cap.limit)) * 100)}%`,
-              }}
-            />
-          </span>
-          {inventory.cap.used} of {inventory.cap.limit} slots
-        </span>
-
-        <button
-          className="btn primary"
-          onClick={() => setAdding(true)}
-          disabled={!inventory.cap.canCreate || busy !== null}
-          title={
-            inventory.cap.canCreate
-              ? 'Register another runner instance on the CI VM'
-              : `The VM is at its limit of ${inventory.cap.limit} instances`
-          }
-        >
-          Add runner
-        </button>
+  const filters: [Filter, string, number][] = [
+    ['all', 'All runners', runners.length],
+    ['online', 'Online', runners.filter(r => r.state === 'online').length],
+    ['busy', 'Running jobs', runners.filter(r => r.state === 'busy').length],
+    ['stopped', 'Stopped', runners.filter(r => r.state === 'stopped').length],
+    ['attention', 'Needs attention', runners.filter(r => !r.protectedRunner && ATTENTION_STATES.includes(r.state)).length],
+  ];
+  const pending = confirm ? planBatch(runners, new Set(confirm.names), confirm.action) : null;
+  return <>
+    <div className="page-heading">
+      <div><h1>Runners</h1><p>{inventory.target}</p></div>
+      <div className="heading-actions">
+        <span className="inventory-time">Updated {new Date(inventory.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+        <button className="btn" disabled={refreshing || busy !== null} onClick={async () => { setRefreshing(true); try { await onRefresh(); } finally { setRefreshing(false); } }}>{refreshing ? 'Refreshing…' : 'Refresh'}</button>
+        <button className="btn primary" disabled={!inventory.cap.canCreate || busy !== null} title={!inventory.cap.canCreate ? `All ${inventory.cap.limit} runner slots are in use` : undefined} onClick={() => setAdding(true)}>Add runner</button>
       </div>
-
-      <Section title="VM headroom">
-        <HeadroomStrip headroom={inventory.headroom} />
-      </Section>
-
-      {groups.ordered.map(([title, runners]) =>
-        runners.length === 0 ? null : (
-          <Section key={title} title={title} count={runners.length}>
-            <div className="runner-list">
-              {runners.map((r) => (
-                <RunnerCard
-                  key={r.name}
-                  runner={r}
-                  busy={busy}
-                  onAction={onAction}
-                  onDelete={onDelete}
-                  onLogs={showLogs}
-                />
-              ))}
-            </div>
-          </Section>
-        ),
-      )}
-
-      {inventory.runners.length === 0 ? (
-        <div className="card">
-          <div className="empty">
-            <strong>No runners yet</strong>
-            Add one to start accepting jobs on this CI VM.
-          </div>
+    </div>
+    {inventory.warnings.map(w => <Banner key={w} tone="warning">{w}</Banner>)}
+    {logError ? <Banner tone="critical" hint={logError}>Could not read the service log</Banner> : null}
+    <HeadroomStrip headroom={inventory.headroom} />
+    <div className="runner-workspace">
+      <div className="filter-tabs" aria-label="Filter runners by status">
+        {filters.map(([value, label, count]) => <button key={value} aria-pressed={filter === value} disabled={busy !== null} onClick={() => changeFilter(value)}>{label}<span>{count}</span></button>)}
+      </div>
+      <div className="table-tools">
+        <input type="search" aria-label="Search runners" placeholder="Search name or label…" value={query} disabled={busy !== null} onChange={e => { setQuery(e.target.value); setSelected(new Set()); }} />
+        <span className="table-count">{visible.length} of {runners.length} runners</span>
+        {query || filter !== 'all' ? <button className="link" disabled={busy !== null} onClick={() => { setQuery(''); changeFilter('all'); }}>Clear filters</button> : null}
+      </div>
+      {chosen.length > 0 ? <div className="batch-toolbar" aria-label="Batch actions">
+        <strong>{chosen.length} selected</strong>
+        <div className="batch-buttons">{(['start', 'stop', 'restart', 'delete'] as const).map(action => {
+          const { eligible } = planBatch(runners, effectiveSelection, action);
+          return <button key={action} className={`btn${action === 'delete' ? ' danger' : ''}`} disabled={busy !== null || eligible.length === 0} onClick={() => setConfirm({ action, names: [...effectiveSelection] })}>{ACTION_LABEL[action]} <span>{eligible.length}</span></button>;
+        })}</div>
+        <button className="link" disabled={busy !== null} onClick={() => setSelected(new Set())}>Clear selection</button>
+      </div> : <div className="selection-hint">Select runners to start, stop, restart or delete them together.</div>}
+      {batch ? <div className="batch-results">
+        <div className="results-heading">
+          <strong role="status">{batch.running ? `${ACTION_LABEL[batch.action]}: ${batch.results.length} of ${batch.total} processed` : `${ACTION_LABEL[batch.action]} finished: ${batch.results.filter(r => r.status === 'success').length} succeeded, ${batch.results.filter(r => r.status === 'failure').length} failed, ${batch.results.filter(r => r.status === 'skipped').length} skipped`}</strong>
+          {batch.running ? <button className="btn" disabled={cancelling} onClick={() => { setCancelling(true); onCancelBatch(); }}>{cancelling ? 'Stopping after this runner…' : 'Cancel remaining'}</button> : <button className="link" onClick={onDismissBatch}>Dismiss results</button>}
         </div>
-      ) : null}
-
-      {adding ? (
-        <AddRunnerDialog
-          inventory={inventory}
-          defaultLabels={me?.defaultLabels ?? []}
-          onClose={() => setAdding(false)}
-          onCreate={onCreate}
-        />
-      ) : null}
-
-      {logs ? <LogDialog name={logs.name} lines={logs.lines} onClose={() => setLogs(null)} /> : null}
-    </>
-  );
+        {batch.running ? <><progress max={batch.total} value={batch.results.length} aria-label="Batch progress" /><p>{batch.current ? `Waiting for ${batch.current}…` : 'Preparing next runner…'} Keep this page open until the batch finishes.</p></> : null}
+        <details open={batch.results.some(r => r.status !== 'success')}><summary>Results by runner</summary><ul>{batch.results.map(r => <li key={r.name} data-result={r.status}><code>{r.name}</code><span>{r.status === 'success' ? 'Completed' : r.message}</span></li>)}</ul></details>
+      </div> : null}
+      <div className="table-scroll" tabIndex={0} role="region" aria-label="Runner inventory">
+        <table className="runner-table">
+          <caption className="sr-only">Runner status, boot behavior and actions</caption>
+          <thead><tr>
+            <th className="check-cell"><input ref={selectAll} type="checkbox" aria-label="Select all visible runners" checked={selectable.length > 0 && chosen.length === selectable.length} disabled={busy !== null || !selectable.length} onChange={e => setSelected(new Set(e.target.checked ? selectable.map(r => r.name) : []))} /></th>
+            <th scope="col">Runner</th><th scope="col">Status</th><th scope="col">Labels</th><th scope="col">Start on boot</th><th scope="col" className="row-actions-heading">Actions</th>
+          </tr></thead>
+          <tbody>{visible.map(r => <tr key={r.name} data-selected={effectiveSelection.has(r.name)}>
+            <td className="check-cell"><input type="checkbox" aria-label={`Select ${r.name}`} disabled={busy !== null || r.protectedRunner || !Object.values(r.actions).some(Boolean)} checked={effectiveSelection.has(r.name)} onChange={e => setSelected(previous => { const next = new Set(previous); if (e.target.checked) next.add(r.name); else next.delete(r.name); return next; })} /></td>
+            <th scope="row"><span className="runner-name">{r.name}</span>{r.protectedRunner ? <span className="protected-note">Protected</span> : null}<span className="runner-description">{r.detail}</span></th>
+            <td><StateBadge state={r.state} /></td>
+            <td><div className="runner-labels">{(r.github?.labels ?? []).filter(l => !AUTOMATIC_LABELS.has(l)).map(l => <span className="chip" key={l}>{l}</span>)}<span className="automatic-labels">{(r.github?.labels ?? []).filter(l => AUTOMATIC_LABELS.has(l)).join(' · ') || (r.github ? 'No labels' : r.local?.registered ? 'Labels unavailable' : 'No GitHub registration')}</span></div></td>
+            <td><span className="boot-state">{r.local?.serviceInstalled ? r.local.enabled === 'enabled' ? 'Enabled' : r.local.enabled === 'disabled' ? 'Disabled' : r.local.enabled ?? 'Unknown' : 'No service'}</span></td>
+            <td><div className="row-actions">
+              {r.local?.unit ? <button className="btn" disabled={busy !== null} onClick={() => void showLogs(r.name)} aria-label={`Logs for ${r.name}`}>Logs</button> : null}
+              {!r.protectedRunner && r.actions.start ? <button className="btn" disabled={busy !== null || chosen.length > 0} onClick={() => requestAction(r.name, 'start')} aria-label={`Start ${r.name}`}>Start</button> : null}
+              {!r.protectedRunner && !r.actions.start && r.actions.stop ? <button className="btn" disabled={busy !== null || chosen.length > 0} onClick={() => requestAction(r.name, 'stop')} aria-label={`Stop ${r.name}`}>Stop</button> : null}
+              {!r.protectedRunner ? <details className="row-menu"><summary aria-label={`More actions for ${r.name}`}>•••</summary><div>
+                {r.actions.restart ? <button className="btn" disabled={busy !== null || chosen.length > 0} onClick={() => requestAction(r.name, 'restart')}>Restart</button> : null}
+                {r.actions.delete ? <button className="btn danger" disabled={busy !== null || chosen.length > 0} onClick={() => requestAction(r.name, 'delete')}>Delete</button> : null}
+              </div></details> : null}
+            </div></td>
+          </tr>)}</tbody>
+        </table>
+        {!visible.length ? <div className="empty"><strong>{runners.length ? 'No runners match these filters' : 'No runners yet'}</strong>{runners.length ? 'Try a different name, label or status.' : 'Add a runner to start accepting jobs.'}</div> : null}
+      </div>
+      <div className="table-footnote"><span>{inventory.cap.used} / {inventory.cap.limit} slots used</span><span>Start enables boot startup. Stop disables it. Status refreshes every 15 seconds.</span></div>
+    </div>
+    {confirm && pending ? <ConfirmBatch action={confirm.action} eligible={pending.eligible} skipped={pending.skipped} onClose={() => setConfirm(null)} onConfirm={() => {
+      const action = confirm.action; const names = pending.eligible.map(r => r.name);
+      setConfirm(null); setCancelling(false);
+      void onBatch(names, action).then(results => setSelected(new Set(results.filter(r => r.status !== 'success').map(r => r.name))));
+    }} /> : null}
+    {adding ? <AddRunnerDialog inventory={inventory} defaultLabels={me?.defaultLabels ?? []} onClose={() => setAdding(false)} onCreate={onCreate} /> : null}
+    {logs ? <LogDialog name={logs.name} lines={logs.lines} onClose={() => setLogs(null)} /> : null}
+  </>;
 }
 
-/* --------------------------------------------------------------- grouping */
-
-function groupRunners(runners: RunnerView[]) {
-  const attention: RunnerView[] = [];
-  const active: RunnerView[] = [];
-  const stopped: RunnerView[] = [];
-  const unmanaged: RunnerView[] = [];
-
-  for (const r of runners) {
-    if (r.protectedRunner) unmanaged.push(r);
-    else if (ATTENTION_STATES.includes(r.state)) attention.push(r);
-    else if (r.state === 'online' || r.state === 'busy') active.push(r);
-    else stopped.push(r);
-  }
-
-  const byRank = (a: RunnerView, b: RunnerView) =>
-    STATE[a.state].rank - STATE[b.state].rank || a.name.localeCompare(b.name);
-  attention.sort(byRank);
-  active.sort(byRank);
-  stopped.sort(byRank);
-
-  return {
-    attention,
-    ordered: [
-      ['Needs attention', attention],
-      ['Active', active],
-      ['Stopped', stopped],
-      ['Not managed here', unmanaged],
-    ] as [string, RunnerView[]][],
-  };
-}
-
-function countStates(runners: RunnerView[]) {
-  let online = 0;
-  let busy = 0;
-  let stopped = 0;
-  let attention = 0;
-  for (const r of runners) {
-    if (r.protectedRunner) continue;
-    if (ATTENTION_STATES.includes(r.state)) attention++;
-    else if (r.state === 'busy') busy++;
-    else if (r.state === 'online') online++;
-    else if (r.state === 'stopped') stopped++;
-  }
-  return { online, busy, stopped, attention };
-}
-
-/* ------------------------------------------------------------ runner card */
-
-function RunnerCard({
-  runner: r,
-  busy,
-  onAction,
-  onDelete,
-  onLogs,
-}: {
-  runner: RunnerView;
-  busy: string | null;
-  onAction: (name: string, action: Action) => void;
-  onDelete: (name: string) => void;
-  onLogs: (name: string) => void;
-}) {
-  const anyBusy = busy !== null;
-  const tone = STATE[r.state].tone;
-  const attention = ATTENTION_STATES.includes(r.state) && !r.protectedRunner;
-
-  return (
-    <article
-      className="runner"
-      data-attention={attention ? (tone === 'critical' ? 'critical' : 'true') : undefined}
-    >
-      <div>
-        <StateBadge state={r.state} />
+function ConfirmBatch({ action, eligible, skipped, onClose, onConfirm }: { action: BatchAction; eligible: RunnerView[]; skipped: RunnerView[]; onClose: () => void; onConfirm: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [confirmation, setConfirmation] = useState('');
+  useEffect(() => { ref.current?.showModal(); }, []);
+  const busyCount = eligible.filter(r => r.state === 'busy' || r.github?.busy).length;
+  const phrase = `delete ${eligible.length}`;
+  return <dialog ref={ref} onCancel={onClose} onClose={onClose} aria-labelledby="batch-title" aria-describedby="batch-description">
+    <form onSubmit={e => { e.preventDefault(); if (eligible.length && (action !== 'delete' || confirmation === phrase)) onConfirm(); }}>
+      <div className="dialog-head"><h3 id="batch-title">{ACTION_LABEL[action]} {eligible.length} runner{eligible.length === 1 ? '' : 's'}?</h3><p id="batch-description">{action === 'start' ? 'Start the selected services and enable them at boot.' : action === 'stop' ? 'Stop the selected services and disable them at boot.' : action === 'restart' ? 'Restart the selected services. Boot settings stay as they are.' : 'Remove these instances from the VM and deregister them from GitHub. This cannot be undone.'}</p></div>
+      <div className="dialog-body">
+        {action !== 'start' ? <Banner tone="warning">{busyCount ? `${busyCount} selected runner${busyCount === 1 ? ' is' : 's are'} running a job. ` : ''}Jobs running when this action starts may be interrupted.</Banner> : null}
+        <ul className="confirm-names">{eligible.map(r => <li key={r.name}>{r.name}</li>)}</ul>
+        {skipped.length ? <p className="hint">Skipping {skipped.length} unavailable for this action: {skipped.map(r => r.name).join(', ')}.</p> : null}
+        <p className="hint">Runners are processed one at a time. Each result is recorded separately. Keep this page open until the batch finishes.</p>
+        {action === 'delete' ? <div className="field"><label htmlFor="delete-confirm">Type <code>{phrase}</code> to confirm</label><input id="delete-confirm" autoComplete="off" value={confirmation} onChange={e => setConfirmation(e.target.value)} /></div> : null}
       </div>
-
-      <div className="identity">
-        <div className="name">
-          {r.name}
-          {r.protectedRunner ? <span className="chip" style={{ marginLeft: '0.4rem' }}>protected</span> : null}
-        </div>
-        <div className="detail">{r.detail}</div>
-        <div className="facts">
-          {(r.github?.labels ?? []).map((l) => (
-            <span className="chip" data-auto={AUTOMATIC_LABELS.has(l)} key={l}>
-              {l}
-            </span>
-          ))}
-          {r.local?.unit ? (
-            <span className="unit">
-              {r.local.unit} · {r.local.active ?? 'unknown'} ·{' '}
-              {r.local.enabled === 'enabled' ? 'starts on boot' : 'not enabled'}
-            </span>
-          ) : (
-            <span className="unit">{r.local ? 'no systemd unit' : 'not present on the VM'}</span>
-          )}
-        </div>
-      </div>
-
-      <div className="actions">
-        {r.protectedRunner ? (
-          <span className="unit">not managed here</span>
-        ) : (
-          <>
-            {r.local?.unit ? (
-              <button className="btn" onClick={() => onLogs(r.name)} disabled={anyBusy}>
-                Logs
-              </button>
-            ) : null}
-            {r.actions.start ? (
-              <button className="btn" onClick={() => onAction(r.name, 'start')} disabled={anyBusy}>
-                Start
-              </button>
-            ) : null}
-            {r.actions.stop ? (
-              <button className="btn" onClick={() => onAction(r.name, 'stop')} disabled={anyBusy}>
-                Stop
-              </button>
-            ) : null}
-            {r.actions.restart ? (
-              <button className="btn" onClick={() => onAction(r.name, 'restart')} disabled={anyBusy}>
-                Restart
-              </button>
-            ) : null}
-            {r.actions.delete ? (
-              <button
-                className="btn danger"
-                disabled={anyBusy}
-                onClick={() => {
-                  const what = r.github
-                    ? 'It will be stopped, removed from the VM, and deregistered from GitHub.'
-                    : 'It will be removed from the VM.';
-                  if (window.confirm(`Delete "${r.name}"?\n\n${what}`)) onDelete(r.name);
-                }}
-              >
-                Delete
-              </button>
-            ) : null}
-          </>
-        )}
-      </div>
-    </article>
-  );
+      <div className="dialog-actions"><button type="button" className="btn" autoFocus onClick={onClose}>Cancel</button><button className={`btn ${action === 'delete' ? 'danger' : 'primary'}`} disabled={!eligible.length || (action === 'delete' && confirmation !== phrase)}>{ACTION_LABEL[action]} {eligible.length} runner{eligible.length === 1 ? '' : 's'}</button></div>
+    </form>
+  </dialog>;
 }
 
 /* ----------------------------------------------------------- add dialog */
@@ -345,7 +198,7 @@ function AddRunnerDialog({
   };
 
   return (
-    <dialog ref={ref} onCancel={close} onClose={onClose}>
+    <dialog ref={ref} onCancel={close} onClose={onClose} aria-label="Add a runner">
       <form
         method="dialog"
         onSubmit={async (e) => {
@@ -430,7 +283,7 @@ function LogDialog({ name, lines, onClose }: { name: string; lines: string[]; on
     onClose();
   };
   return (
-    <dialog ref={ref} onCancel={close} onClose={onClose}>
+    <dialog ref={ref} onCancel={close} onClose={onClose} aria-label={`Logs for ${name}`}>
       <div className="dialog-head">
         <h3>{name}</h3>
         <p>Last {lines.length} lines from the runner's systemd service.</p>

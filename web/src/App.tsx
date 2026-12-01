@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { ATTENTION_STATES } from './components';
 import { RunnersView, type Action } from './RunnersView';
+import { executeBatch, type BatchAction, type BatchProgress } from './batch';
 import { SettingsView } from './SettingsView';
 import type { Inventory, Me } from './types';
 
@@ -26,6 +27,9 @@ export function App() {
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const mutationLock = useRef(false);
+  const cancelBatch = useRef(false);
+  const [batch, setBatch] = useState<BatchProgress | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const pushToast = useCallback((t: Omit<Toast, 'id'>) => {
@@ -68,6 +72,8 @@ export function App() {
   /** Runs a mutation, reports it as a toast, and re-reads state either way. */
   const run = useCallback(
     async (key: string, fn: () => Promise<unknown>, success: string) => {
+      if (mutationLock.current) throw new Error('Another action is still running.');
+      mutationLock.current = true;
       setBusy(key);
       try {
         await fn();
@@ -79,12 +85,40 @@ export function App() {
           hint: err instanceof ApiError ? err.hint : undefined,
         });
       } finally {
+        mutationLock.current = false;
         setBusy(null);
         await refresh();
       }
     },
     [pushToast, refresh],
   );
+
+  const runBatch = async (names: string[], action: BatchAction) => {
+    if (mutationLock.current) return [];
+    mutationLock.current = true;
+    cancelBatch.current = false;
+    setBusy('batch');
+    setBatch({ action, total: names.length, current: null, results: [], running: true });
+    try {
+      return await executeBatch(names,
+        name => action === 'delete' ? api.remove(name) : api[action](name),
+        (results, current) => setBatch({ action, total: names.length, current, results, running: true }),
+        () => cancelBatch.current,
+      );
+    } finally {
+      setBatch(previous => previous ? { ...previous, current: null, running: false } : null);
+      mutationLock.current = false;
+      setBusy(null);
+      await refresh();
+    }
+  };
+
+  useEffect(() => {
+    if (!batch?.running) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [batch?.running]);
 
   const attentionCount =
     inventory?.runners.filter((r) => !r.protectedRunner && ATTENTION_STATES.includes(r.state)).length ?? 0;
@@ -100,10 +134,10 @@ export function App() {
           {inventory ? <span className="target-chip">{inventory.target}</span> : null}
 
           <nav className="nav" aria-label="Sections">
-            <button onClick={() => navigate('runners')} aria-current={route === 'runners' ? 'page' : undefined}>
+            <button disabled={busy !== null} onClick={() => navigate('runners')} aria-current={route === 'runners' ? 'page' : undefined}>
               Runners
             </button>
-            <button onClick={() => navigate('settings')} aria-current={route === 'settings' ? 'page' : undefined}>
+            <button disabled={busy !== null} onClick={() => navigate('settings')} aria-current={route === 'settings' ? 'page' : undefined}>
               Settings
             </button>
           </nav>
@@ -112,6 +146,7 @@ export function App() {
             <span>{me?.user.name || me?.user.username || '…'}</span>
             <button
               className="link"
+              disabled={busy !== null}
               onClick={async () => {
                 const { endSessionUrl } = await api.logout();
                 window.location.href = endSessionUrl ?? '/';
@@ -148,15 +183,13 @@ export function App() {
             inventory={inventory}
             me={me}
             busy={busy}
+            batch={batch}
+            onBatch={runBatch}
+            onCancelBatch={() => { cancelBatch.current = true; }}
+            onDismissBatch={() => setBatch(null)}
+            onRefresh={refresh}
             onAction={(name, action: Action) =>
               run(`${action}:${name}`, () => api[action](name), `${name} ${pastTense(action)}.`)
-            }
-            onDelete={(name) =>
-              run(
-                `delete:${name}`,
-                () => api.remove(name),
-                `${name} removed from the VM and deregistered from GitHub.`,
-              )
             }
             onCreate={async (name, labels) => {
               await run(

@@ -2,6 +2,7 @@ export type RunnerState =
   | 'online'
   | 'busy'
   | 'disconnected'
+  | 'github-unknown'
   | 'stopped'
   | 'no-service'
   | 'orphan-github'
@@ -29,6 +30,7 @@ export interface LocalInstance {
   subState: string | null;
   activeSince: string | null;
   legacy: boolean;
+  registrationUrl: string | null;
 }
 
 export interface RunnerView {
@@ -37,6 +39,7 @@ export interface RunnerView {
   detail: string;
   github: GitHubRunner | null;
   local: LocalInstance | null;
+  registrationUrl: string | null;
   protectedRunner: boolean;
   actions: { start: boolean; stop: boolean; restart: boolean; delete: boolean };
 }

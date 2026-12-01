@@ -16,6 +16,7 @@ interface Presentation {
 export const STATE: Record<RunnerState, Presentation> = {
   'orphan-github': { tone: 'critical', glyph: '✕', label: 'Orphan in GitHub', rank: 0 },
   'orphan-local': { tone: 'critical', glyph: '✕', label: 'Orphan on VM', rank: 0 },
+  'github-unknown': { tone: 'warning', glyph: '▲', label: 'GitHub unavailable', rank: 1 },
   disconnected: { tone: 'warning', glyph: '▲', label: 'Disconnected', rank: 1 },
   'no-service': { tone: 'warning', glyph: '▲', label: 'No service', rank: 1 },
   unregistered: { tone: 'warning', glyph: '▲', label: 'Unregistered', rank: 1 },
@@ -28,6 +29,7 @@ export const ATTENTION_STATES: RunnerState[] = [
   'orphan-github',
   'orphan-local',
   'disconnected',
+  'github-unknown',
   'no-service',
   'unregistered',
 ];
@@ -111,7 +113,7 @@ function MeterCell({
         className="meter"
         data-severity={sev === 'normal' ? undefined : sev}
         role="meter"
-        aria-valuenow={Math.round(fraction * 100)}
+        aria-valuenow={Math.min(100, Math.max(0, Math.round(fraction * 100)))}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-label={label}
