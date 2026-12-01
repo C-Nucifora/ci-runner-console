@@ -63,7 +63,8 @@ enumerate() {
     [[ -r $d/.runner ]] && name=$(python3 -c '
 import json,sys
 try:
-    print(json.load(open(sys.argv[1])).get("agentName",""))
+    raw = open(sys.argv[1], "rb").read().decode("utf-8-sig")
+    print(json.loads(raw).get("agentName",""))
 except Exception:
     print("")' "$d/.runner" 2>/dev/null || true)
     [[ -z $name ]] && name=$(basename "$d")
@@ -120,9 +121,18 @@ d,n,u,active,enabled,substate,since = sys.argv[1:8]
 # treating the two as equivalent would merge a half-configured directory with a
 # real GitHub registration of the same name.
 registered = os.path.exists(os.path.join(d,".credentials"))
+registration_url = None
+try:
+    raw = open(os.path.join(d,".runner"), "rb").read().decode("utf-8-sig")
+    value = json.loads(raw).get("gitHubUrl")
+    if isinstance(value, str) and value.startswith("https://github.com/"):
+        registration_url = value.rstrip("/")
+except Exception:
+    pass
 print(json.dumps({
   "dir": d, "name": n, "unit": u or None,
   "registered": registered,
+  "registrationUrl": registration_url,
   "serviceInstalled": bool(u) and os.path.exists("/etc/systemd/system/"+u),
   "active": active or None, "enabled": enabled or None,
   "subState": substate or None, "activeSince": since or None,
@@ -263,6 +273,15 @@ cmd_remove() {
   require_name "$name"
   d=$(dir_for "$name") || die "no such runner instance: $name"
   [[ $d != "$LEGACY_DIR" ]] || die "refusing to remove the pre-existing $LEGACY_DIR instance"
+
+  # No registration or service metadata means there is nothing to deregister.
+  # Recheck here rather than trusting the console's earlier inventory snapshot.
+  if [[ ! -e $d/.runner && ! -L $d/.runner && ! -e $d/.credentials && ! -L $d/.credentials && ! -e $d/.service && ! -L $d/.service ]]; then
+    [[ ! -L $d ]] || die "refusing to remove a symlinked instance"
+    rm -rf -- "$d"
+    printf '{"ok":true,"name":%s,"deregisteredLocally":true}\n' "$(json_str "$name")"
+    return
+  fi
 
   token=$(read_token)
 

@@ -11,6 +11,8 @@ export interface LocalInstance {
   subState: string | null;
   activeSince: string | null;
   legacy: boolean;
+  /** GitHub org or repository URL recorded by Actions Runner during registration. */
+  registrationUrl: string | null;
 }
 
 export interface Headroom {
@@ -74,7 +76,7 @@ export class RunnerVmControl {
   }
 
   /** `removeToken` is passed over stdin and is never logged or persisted. */
-  async remove(name: string, removeToken: string) {
+  async remove(name: string, removeToken?: string) {
     return this.vm.json<{ name: string; deregisteredLocally: boolean }>(
       ['remove', name],
       removeToken,

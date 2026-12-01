@@ -66,7 +66,9 @@ const schema = z.object({
   }),
 
   runners: z.object({
-    cap: z.coerce.number().int().min(1).max(16).default(3),
+    // The runner VM enforces its own cap as the hard backstop. Keep this bound
+    // high enough for a many-listener VM while still rejecting absurd values.
+    cap: z.coerce.number().int().min(1).max(256).default(3),
     defaultLabels: z.array(z.string()).default([]),
     /** Refuse to touch these names even if they appear in the inventory. */
     protectedNames: z.array(z.string()).default([]),

@@ -34,6 +34,16 @@ export interface RunnerRegistry {
   describe(): string;
 }
 
+/**
+ * Resolves the registry that owns a runner from the URL recorded in its local
+ * `.runner` file. One VM can host organization runners and repository runners,
+ * and GitHub authorizes those API endpoints independently.
+ */
+export interface RunnerRegistryRouter {
+  primary: RunnerRegistry;
+  forRegistrationUrl(registrationUrl: string): RunnerRegistry;
+}
+
 export class GitHubApiError extends Error {
   constructor(
     message: string,
@@ -252,4 +262,54 @@ export function createRegistry(config: Config, credential: GitHubCredential): Ru
     return new OrgRunnerRegistry(credential, apiBaseUrl, owner);
   }
   return new RepoRunnerRegistry(credential, apiBaseUrl, owner, repo!);
+}
+
+export function createRegistryRouter(
+  config: Config,
+  credential: GitHubCredential,
+): RunnerRegistryRouter {
+  const primary = createRegistry(config, credential);
+  const cache = new Map<string, RunnerRegistry>([
+    [normaliseRegistrationUrl(primary.registrationUrl()), primary],
+  ]);
+
+  return {
+    primary,
+    forRegistrationUrl(registrationUrl: string): RunnerRegistry {
+      const key = normaliseRegistrationUrl(registrationUrl);
+      const cached = cache.get(key);
+      if (cached) return cached;
+
+      const url = new URL(key);
+      if (url.origin !== 'https://github.com') {
+        throw new Error(`Unsupported runner registration URL: ${registrationUrl}`);
+      }
+
+      const parts = url.pathname.split('/').filter(Boolean);
+      let registry: RunnerRegistry;
+      if (parts.length === 1) {
+        registry = new OrgRunnerRegistry(credential, config.github.apiBaseUrl, parts[0]!);
+      } else if (parts.length === 2) {
+        registry = new RepoRunnerRegistry(
+          credential,
+          config.github.apiBaseUrl,
+          parts[0]!,
+          parts[1]!,
+        );
+      } else {
+        throw new Error(`Unsupported runner registration URL: ${registrationUrl}`);
+      }
+
+      cache.set(key, registry);
+      return registry;
+    },
+  };
+}
+
+export function normaliseRegistrationUrl(value: string): string {
+  const url = new URL(value);
+  url.hash = '';
+  url.search = '';
+  url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+  return url.toString().replace(/\/$/, '');
 }

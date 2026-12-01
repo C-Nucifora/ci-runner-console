@@ -1,4 +1,9 @@
-import type { GitHubRunner, RunnerRegistry } from './github/registry.js';
+import {
+  normaliseRegistrationUrl,
+  type GitHubRunner,
+  type RunnerRegistry,
+  type RunnerRegistryRouter,
+} from './github/registry.js';
 import type { Headroom, LocalInstance, RunnerVmControl } from './vm/ctl.js';
 
 /**
@@ -14,6 +19,7 @@ export type RunnerState =
   | 'busy'
   /** Service is running locally but GitHub does not see it connected. */
   | 'disconnected'
+  | 'github-unknown'
   /** Registered with GitHub, service installed but not running. Deliberate stop. */
   | 'stopped'
   /** Registered with GitHub, present locally, but no systemd unit was ever installed. */
@@ -32,6 +38,8 @@ export interface RunnerView {
   detail: string;
   github: GitHubRunner | null;
   local: LocalInstance | null;
+  /** GitHub org or repository that owns this registration. */
+  registrationUrl: string | null;
   protectedRunner: boolean;
   actions: {
     start: boolean;
@@ -63,6 +71,7 @@ const NEEDS_ATTENTION: ReadonlySet<RunnerState> = new Set<RunnerState>([
   'unregistered',
   'no-service',
   'disconnected',
+  'github-unknown',
 ]);
 
 export function needsAttention(state: RunnerState): boolean {
@@ -140,15 +149,16 @@ function classify(
 }
 
 export async function buildInventory(
-  registry: RunnerRegistry,
+  registries: RunnerRegistryRouter,
   control: RunnerVmControl,
   opts: { cap: number; protectedNames: string[] },
 ): Promise<Inventory> {
   const warnings: string[] = [];
+  const primary = registries.primary;
 
-  // Query both sides concurrently, but do not let one side's outage hide the other.
-  const [githubResult, localResult, headroomResult] = await Promise.allSettled([
-    registry.listRunners(),
+  // Local metadata says which GitHub endpoint owns each runner, so it must be read
+  // before GitHub is queried. Headroom is independent and can run alongside it.
+  const [localResult, headroomResult] = await Promise.allSettled([
     control.list(),
     control.headroom(),
   ]);
@@ -157,16 +167,6 @@ export async function buildInventory(
     throw new Error(
       `Cannot reach the runner VM: ${errText(localResult.reason)}. ` +
         'Inventory would be misleading without it, so nothing is shown.',
-    );
-  }
-
-  let githubRunners: GitHubRunner[] = [];
-  if (githubResult.status === 'fulfilled') {
-    githubRunners = githubResult.value;
-  } else {
-    warnings.push(
-      `GitHub could not be queried (${errText(githubResult.reason)}). ` +
-        'Rows below show local state only, so registrations may be missing.',
     );
   }
 
@@ -187,42 +187,71 @@ export async function buildInventory(
     warnings.push(`VM resource headroom is unavailable (${errText(headroomResult.reason)}).`);
   }
 
+  const primaryUrl = normaliseRegistrationUrl(primary.registrationUrl());
+  const targetForLocal = new Map<LocalInstance, string>();
+  const targetUrls = new Set<string>([primaryUrl]);
+  for (const local of locals) {
+    if (!local.registered) continue;
+    const targetUrl = normaliseTarget(local.registrationUrl ?? primaryUrl);
+    targetForLocal.set(local, targetUrl);
+    targetUrls.add(targetUrl);
+  }
+
+  // A denied organization endpoint must not hide status that is available from a
+  // permitted repository endpoint. Query every discovered target independently.
+  const targetResults = new Map<string, TargetResult>();
+  await Promise.all(
+    [...targetUrls].map(async (targetUrl) => {
+      let registry: RunnerRegistry | null = null;
+      try {
+        registry = registries.forRegistrationUrl(targetUrl);
+        targetResults.set(targetUrl, {
+          registry,
+          runners: await registry.listRunners(),
+          error: null,
+        });
+      } catch (error) {
+        targetResults.set(targetUrl, { registry, runners: [], error });
+      }
+    }),
+  );
+
   // Only registered instances can correspond to a GitHub registration. An
   // unregistered directory that happens to share a name is a different thing and
   // must not be silently merged with one.
-  const localByName = new Map<string, LocalInstance>();
-  for (const l of locals) {
-    if (l.registered) localByName.set(l.name, l);
-  }
   const unregisteredLocals = locals.filter((l) => !l.registered);
 
   const views: RunnerView[] = [];
-  const seen = new Set<string>();
-
-  for (const gh of githubRunners) {
-    const local = localByName.get(gh.name) ?? null;
-    views.push(makeView(gh.name, gh, local, opts.protectedNames));
-    seen.add(gh.name);
-  }
-
-  for (const [name, local] of localByName) {
-    if (seen.has(name)) continue;
-    // If GitHub was unreachable we cannot tell an orphan from a healthy runner, so
-    // do not accuse it of being one.
-    if (githubResult.status === 'rejected') {
-      views.push({
-        ...makeView(name, null, local, opts.protectedNames),
-        state: 'stopped',
-        detail: 'GitHub state unknown — showing local service state only.',
-      });
-    } else {
-      views.push(makeView(name, null, local, opts.protectedNames));
+  for (const [targetUrl, result] of targetResults) {
+    const targetLocals = locals.filter((local) => targetForLocal.get(local) === targetUrl);
+    if (result.error) {
+      if (targetLocals.length === 0) {
+        warnings.push(
+          `GitHub could not be queried for ${result.registry?.describe() ?? targetUrl} ` +
+            `(${errText(result.error)}).`,
+        );
+      }
+      for (const local of targetLocals) {
+        views.push(makeUnavailableView(local, targetUrl, result, opts.protectedNames));
+      }
+      continue;
     }
-    seen.add(name);
+
+    const localByName = new Map(targetLocals.map((local) => [local.name, local]));
+    const seen = new Set<string>();
+    for (const gh of result.runners) {
+      const local = localByName.get(gh.name) ?? null;
+      views.push(makeView(gh.name, gh, local, opts.protectedNames, targetUrl));
+      seen.add(gh.name);
+    }
+    for (const local of targetLocals) {
+      if (seen.has(local.name)) continue;
+      views.push(makeView(local.name, null, local, opts.protectedNames, targetUrl));
+    }
   }
 
   for (const local of unregisteredLocals) {
-    views.push(makeView(local.name, null, local, opts.protectedNames));
+    views.push(makeView(local.name, null, local, opts.protectedNames, null));
   }
 
   views.sort((a, b) => {
@@ -240,8 +269,11 @@ export async function buildInventory(
       remaining: Math.max(0, opts.cap - used),
       canCreate: used < opts.cap,
     },
-    target: registry.describe(),
-    registrationUrl: registry.registrationUrl(),
+    target:
+      targetResults.size === 1
+        ? primary.describe()
+        : `${targetResults.size} GitHub targets; new runners use ${primary.describe()}`,
+    registrationUrl: primary.registrationUrl(),
     warnings,
     fetchedAt: new Date().toISOString(),
   };
@@ -252,6 +284,7 @@ function makeView(
   github: GitHubRunner | null,
   local: LocalInstance | null,
   protectedNames: string[],
+  registrationUrl: string | null,
 ): RunnerView {
   const { state, detail } = classify(github, local);
   // The pre-existing instance is not this console's to manage. It predates the
@@ -266,6 +299,7 @@ function makeView(
     detail,
     github,
     local,
+    registrationUrl,
     protectedRunner: isProtected,
     actions: {
       start: !isProtected && hasUnit && !running,
@@ -275,6 +309,51 @@ function makeView(
       delete: !isProtected && (Boolean(local) || Boolean(github)),
     },
   };
+}
+
+interface TargetResult {
+  registry: RunnerRegistry | null;
+  runners: GitHubRunner[];
+  error: unknown | null;
+}
+
+function makeUnavailableView(
+  local: LocalInstance,
+  registrationUrl: string,
+  result: TargetResult,
+  protectedNames: string[],
+): RunnerView {
+  const view = makeView(local.name, null, local, protectedNames, registrationUrl);
+  const target = result.registry?.describe() ?? registrationUrl;
+  const failure = errText(result.error);
+
+  if (!local.unit || !local.serviceInstalled) {
+    return {
+      ...view,
+      state: 'no-service',
+      detail: `No service is installed. GitHub access failed for ${target} (${failure}), so registration status is unknown.`,
+    };
+  }
+  if (local.active === 'active') {
+    return {
+      ...view,
+      state: 'github-unknown',
+      detail: `Service is running. GitHub access failed for ${target} (${failure}), so connection and job status are unknown.`,
+    };
+  }
+  return {
+    ...view,
+    state: 'stopped',
+    detail: `Service is ${local.active ?? 'unknown'}. GitHub access failed for ${target} (${failure}), so registration status is unknown.`,
+  };
+}
+
+function normaliseTarget(value: string): string {
+  try {
+    return normaliseRegistrationUrl(value);
+  } catch {
+    return value;
+  }
 }
 
 function errText(reason: unknown): string {

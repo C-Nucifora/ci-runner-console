@@ -4,7 +4,7 @@ import { AuditLog, audited } from '../audit.js';
 import type { Identity, SessionStore } from '../auth/session.js';
 import type { Config } from '../config.js';
 import type { GitHubCredential } from '../github/credentials.js';
-import { GitHubApiError, type RunnerRegistry } from '../github/registry.js';
+import { GitHubApiError, type RunnerRegistry, type RunnerRegistryRouter } from '../github/registry.js';
 import { hostKeyFingerprint, runHealthChecks } from '../health.js';
 import { buildInventory, type RunnerView } from '../reconcile.js';
 import type { RunnerVmControl } from '../vm/ctl.js';
@@ -54,13 +54,14 @@ export function registerApiRoutes(
   deps: {
     config: Config;
     sessions: SessionStore;
-    registry: RunnerRegistry;
+    registries: RunnerRegistryRouter;
     credential: GitHubCredential;
     control: RunnerVmControl;
     audit: AuditLog;
   },
 ) {
-  const { config, sessions, registry, credential, control, audit } = deps;
+  const { config, sessions, registries, credential, control, audit } = deps;
+  const registry = registries.primary;
 
   function requireIdentity(req: FastifyRequest): Identity {
     const identity = sessions.get(req.cookies[SESSION_COOKIE]);
@@ -82,7 +83,7 @@ export function registerApiRoutes(
   }
 
   async function inventory() {
-    return buildInventory(registry, control, {
+    return buildInventory(registries, control, {
       cap: config.runners.cap,
       protectedNames: config.runners.protectedNames,
     });
@@ -341,7 +342,14 @@ export function registerApiRoutes(
     if (!RUNNER_NAME.test(name)) throw new HttpError(400, 'Invalid runner name');
 
     const before = await inventory();
+    if (before.runners.filter((runner) => runner.name === name).length > 1) {
+      throw new HttpError(409, `${name} identifies multiple runners. Resolve the duplicate names before deletion.`);
+    }
     const view = findRunner(before.runners, name);
+    if (view.github?.busy) throw new HttpError(409, `${name} is executing a job. Retry when idle.`);
+    const runnerRegistry = view.registrationUrl
+      ? registries.forRegistrationUrl(view.registrationUrl)
+      : registry;
 
     return audited(
       audit,
@@ -355,11 +363,21 @@ export function registerApiRoutes(
       async () => {
         const steps: string[] = [];
 
+        // A never-registered directory has no GitHub registration to remove.
+        // The VM rechecks metadata before accepting a tokenless removal.
+        if (view.local && !view.local.registered && !view.github) {
+          await control.remove(name);
+          if ((await control.list()).some((local) => local.name === name)) {
+            throw new HttpError(502, `${name} still exists on the VM after cleanup.`);
+          }
+          return { ok: true, steps: ['unregistered local instance removed'] };
+        }
+
         // Remove the local instance first, using a removal token so the runner
         // deregisters itself cleanly. If that fails we still force the GitHub side
         // below, because a half-deleted runner is worse than either extreme.
         if (view.local) {
-          const removal = await registry.createRemoveToken();
+          const removal = await runnerRegistry.createRemoveToken();
           const result = await control.remove(name, removal.token);
           steps.push(
             result.deregisteredLocally
@@ -370,10 +388,10 @@ export function registerApiRoutes(
 
         // Re-read GitHub rather than trusting the pre-action snapshot: config.sh
         // remove may already have cleared the registration.
-        const remaining = await registry.listRunners().catch(() => null);
+        const remaining = await runnerRegistry.listRunners().catch(() => null);
         const stale = remaining?.find((r) => r.name === name) ?? null;
         if (stale) {
-          await registry.deleteRunner(stale.id);
+          await runnerRegistry.deleteRunner(stale.id);
           steps.push('GitHub registration deleted');
         } else if (view.github) {
           steps.push('GitHub registration already gone');

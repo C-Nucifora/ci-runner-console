@@ -9,7 +9,7 @@ import { OidcClient } from './auth/oidc.js';
 import { LoginStateStore, SessionStore } from './auth/session.js';
 import { loadConfig } from './config.js';
 import { PersonalAccessTokenCredential } from './github/credentials.js';
-import { createRegistry } from './github/registry.js';
+import { createRegistryRouter } from './github/registry.js';
 import { registerApiRoutes } from './routes/api.js';
 import { registerAuthRoutes, SESSION_COOKIE } from './routes/auth.js';
 import { RunnerVmControl } from './vm/ctl.js';
@@ -99,7 +99,8 @@ async function main() {
   const loginStates = new LoginStateStore();
   const oidc = new OidcClient(config.oidc, `${config.publicBaseUrl}/auth/callback`);
   const credential = new PersonalAccessTokenCredential(config.github.token);
-  const registry = createRegistry(config, credential);
+  const registries = createRegistryRouter(config, credential);
+  const registry = registries.primary;
   const control = new RunnerVmControl(new RunnerVm(config.vm));
   const audit = new AuditLog(config.auditLogPath);
 
@@ -108,7 +109,7 @@ async function main() {
   app.get('/healthz', async () => ({ status: 'ok', service: 'ci-runner-console' }));
 
   registerAuthRoutes(app, { config, oidc, sessions, loginStates });
-  registerApiRoutes(app, { config, sessions, registry, credential, control, audit });
+  registerApiRoutes(app, { config, sessions, registries, credential, control, audit });
 
   const webRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'web', 'dist');
   // @fastify/static strips `prefix` before resolving against `root`, so the root
